@@ -8,7 +8,7 @@ import time
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from datetime import time as dtime
 from pathlib import Path
 from typing import NamedTuple
@@ -321,6 +321,42 @@ def run_load(conn, root: Path, dates: Path, dry_run: bool) -> dict:
     return summary
 
 
+NEW_URL = "https://www.tjmedia.com/legacy/api/newSongOfMonth"
+CHART_URL = "https://www.tjmedia.com/legacy/api/topAndHot100"
+
+
+def warn_unknown_icongubun(items: list[dict]) -> None:
+    odd = unknown((str(i.get("icongubun", "")) for i in items), KNOWN_ICONGUBUN)
+    if odd:
+        print(f"경고: 처음 보는 icongubun {odd}")
+
+
+def run_new(conn, tj, today: date) -> int:
+    """지난달 신곡을 넣는다. 커밋은 하지 않는다. 새로 넣은 수."""
+    last_month = today.replace(day=1) - timedelta(days=1)
+    items = parse_api(tj.request("POST", NEW_URL, data={"searchYm": last_month.strftime("%Y%m")}))
+    warn_unknown_icongubun(items)
+    songs = [s for s in map(song_from_item, items) if s]
+    inserted = insert_songs(conn, songs)
+    print(f"받은 곡 {len(items)}, 넣은 곡 {inserted}, 글자 문제로 뺀 곡 {len(items) - len(songs)}")
+    return inserted
+
+
+def run_chart(conn, tj, today: date) -> int:
+    """주간 TOP100을 tj_score로 반영한다. 커밋은 하지 않는다. 새로 넣은 수."""
+    items = parse_api(tj.request("POST", CHART_URL, data={
+        "chartType": "TOP", "searchStartDate": (today - timedelta(days=30)).isoformat(),
+        "searchEndDate": today.isoformat(), "strType": "1"}))
+    warn_unknown_icongubun(items)
+    try:
+        ranked = [(int(i["rank"]), s) for i in items if (s := song_from_item(i, country="KOR"))]
+    except (KeyError, TypeError, ValueError) as e:
+        raise CrawlError(f"차트 순위를 읽을 수 없다: {e!r}") from e
+    inserted = apply_chart(conn, ranked)
+    print(f"받은 곡 {len(items)}, 넣은 곡 {inserted}, 글자 문제로 뺀 곡 {len(items) - len(ranked)}")
+    return inserted
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="crawl.py")
     sub = ap.add_subparsers(dest="mode", required=True)
@@ -332,10 +368,16 @@ def main(argv: list[str] | None = None) -> int:
     l.add_argument("--dry-run", action="store_true")
     l.add_argument("--pages", type=Path, default=Path("data/pages"))
     l.add_argument("--dates", type=Path, default=Path("data/audit-2026-12-03/newsong_201001.body"))
+    sub.add_parser("new", help="지난달 신곡을 넣는다")
+    sub.add_parser("chart", help="주간 TOP100을 tj_score에 반영한다")
     args = ap.parse_args(argv)
     try:
         if args.mode == "backfill-fetch":
             print(f"요청 {fetch_unit(TJ(), args.nation, args.digit, args.pages)}회")
+        elif args.mode in ("new", "chart"):
+            with connect() as conn:  # DB 설정 오류가 TJ 요청보다 먼저 드러나도록 먼저 연결
+                run = run_new if args.mode == "new" else run_chart
+                run(conn, TJ(), datetime.now(KST).date())
         elif args.dry_run:
             run_load(None, args.pages, args.dates, True)
         else:
