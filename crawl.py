@@ -189,9 +189,9 @@ def insert_songs(conn, songs: Iterable[Song]) -> int:
         unique.setdefault(s.number, s)
     if not unique:
         return 0
-    have = conn.execute("SELECT song_number FROM song_info WHERE song_number = ANY(%s)",
-                        (list(unique),)).fetchall()
-    new = [s for n, s in unique.items() if (n,) not in have]
+    have = {r[0] for r in conn.execute("SELECT song_number FROM song_info WHERE song_number = ANY(%s)",
+                                       (list(unique),)).fetchall()}
+    new = [s for n, s in unique.items() if n not in have]
     with conn.cursor() as cur:
         cur.executemany(
             "INSERT INTO song_info (song_number, song_name, artist_name, is_mr, is_live, country,"
