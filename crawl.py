@@ -7,7 +7,7 @@ import sys
 import time
 from collections import Counter
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from datetime import time as dtime
 from pathlib import Path
@@ -255,6 +255,70 @@ def fetch_unit(tj, nation: str, digit: str, root: Path) -> int:
     return sent
 
 
+def build_load(root: Path, dates: Path) -> tuple[list[Song], dict]:
+    """저장된 쪽 파일 + 등록일 목록 → (곡, 요약). DB는 쓰지 않는다."""
+    files = sorted(root.glob("*/*/*.html"))
+    if not files:
+        raise CrawlError(f"쪽 파일이 없다: {root}")
+    for p in files:
+        if p.parent.parent.name not in NATIONS:
+            raise CrawlError(f"알 수 없는 나라 폴더: {p}")
+    files.sort(key=lambda p: (NATIONS.index(p.parent.parent.name), p))
+    songs: dict[int, Song] = {}
+    rows_total = dropped = conflicts = 0
+    icons: list[str] = []
+    for p in files:
+        rows, _ = parse_search_page(p.read_text(encoding="utf-8"))
+        if not rows:
+            raise CrawlError(f"곡이 없는 쪽 파일: {p}")
+        nation = p.parent.parent.name
+        for r in rows:
+            rows_total += 1
+            icons.extend(r.icons)
+            s = make_song(r.number, r.title, r.artist, is_mr="mr" in r.icons,
+                          is_live="live" in r.icons, country=nation)
+            if s is None:
+                dropped += 1
+            elif r.number not in songs:
+                songs[r.number] = s
+            elif songs[r.number].country != nation:
+                conflicts += 1
+    if not dates.is_file():
+        raise CrawlError(f"등록일 파일이 없다: {dates}")
+    date_only = 0
+    for item in parse_api(dates.read_text(encoding="utf-8")):
+        s = song_from_item(item)
+        if s is None:
+            dropped += 1
+        elif s.number in songs:
+            songs[s.number] = replace(songs[s.number], published=s.published)
+        else:
+            songs[s.number] = s
+            date_only += 1
+    out = list(songs.values())
+    summary = {
+        "files": len(files), "rows": rows_total, "songs": len(out),
+        "by_country": dict(Counter(s.country for s in out)),
+        "mr": sum(s.is_mr for s in out), "live": sum(s.is_live for s in out),
+        "dated": sum(s.published is not None for s in out), "date_only": date_only,
+        "nation_conflicts": conflicts, "dropped": dropped,
+        "unknown_icons": unknown(icons, KNOWN_ICONS),
+    }
+    return out, summary
+
+
+def run_load(conn, root: Path, dates: Path, dry_run: bool) -> dict:
+    """커밋은 하지 않는다. 요약을 출력하고 돌려준다."""
+    songs, summary = build_load(root, dates)
+    for k, v in summary.items():
+        print(f"{k}: {v}")
+    if not dry_run:
+        summary["inserted"] = insert_songs(conn, songs)
+        summary["skipped"] = len(songs) - summary["inserted"]
+        print(f"inserted: {summary['inserted']}\nskipped: {summary['skipped']}")
+    return summary
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="crawl.py")
     sub = ap.add_subparsers(dest="mode", required=True)
@@ -262,10 +326,19 @@ def main(argv: list[str] | None = None) -> int:
     f.add_argument("--nation", required=True, choices=NATIONS)
     f.add_argument("--digit", required=True, choices=list("0123456789"))
     f.add_argument("--pages", type=Path, default=Path("data/pages"))
+    l = sub.add_parser("backfill-load", help="저장된 쪽 파일을 DB에 넣는다")
+    l.add_argument("--dry-run", action="store_true")
+    l.add_argument("--pages", type=Path, default=Path("data/pages"))
+    l.add_argument("--dates", type=Path, default=Path("data/audit-2026-12-03/newsong_201001.body"))
     args = ap.parse_args(argv)
     try:
-        sent = fetch_unit(TJ(), args.nation, args.digit, args.pages)
-        print(f"요청 {sent}회")
+        if args.mode == "backfill-fetch":
+            print(f"요청 {fetch_unit(TJ(), args.nation, args.digit, args.pages)}회")
+        elif args.dry_run:
+            run_load(None, args.pages, args.dates, True)
+        else:
+            with connect() as conn:  # 정상 종료 시 커밋, 예외 시 되돌림
+                run_load(conn, args.pages, args.dates, False)
     except CrawlError as e:
         print(f"오류: {e}", file=sys.stderr)
         return 1
