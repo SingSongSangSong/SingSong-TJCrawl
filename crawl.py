@@ -1,13 +1,16 @@
 """TJ 노래방 곡 목록을 PostgreSQL에 넣는 크롤러."""
+import argparse
 import json
 import os
 import re
+import sys
 import time
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date, datetime
 from datetime import time as dtime
+from pathlib import Path
 from typing import NamedTuple
 from zoneinfo import ZoneInfo
 
@@ -214,3 +217,60 @@ def apply_chart(conn, ranked: list[tuple[int, Song]]) -> int:
         cur.executemany("UPDATE song_info SET tj_score = (101 - %s) / 100.0 WHERE song_number = %s",
                         [(rank, s.number) for rank, s in ranked])
     return inserted
+
+
+# ── 모드 ──────────────────────────────────────────────────────
+
+SEARCH_URL = "https://www.tjmedia.com/song/accompaniment_search"
+PAGE_SIZE = 100
+
+
+def fetch_unit(tj, nation: str, digit: str, root: Path) -> int:
+    """(나라, 숫자) 하나의 검색 결과 쪽을 모두 파일로 저장한다. 받아 둔 쪽은 건너뛴다. 보낸 요청 수."""
+    folder = root / nation / digit
+    folder.mkdir(parents=True, exist_ok=True)
+    sent, page, last = 0, 1, None
+    while last is None or page <= last:
+        path = folder / f"{page:04d}.html"
+        if path.exists():
+            html = path.read_text(encoding="utf-8")
+        else:
+            html = tj.request("GET", SEARCH_URL, params={
+                "pageNo": str(page), "pageRowCnt": str(PAGE_SIZE), "strSotrGubun": "ASC",
+                "strSortType": "", "nationType": nation, "strType": "16", "searchTxt": digit})
+            sent += 1
+        rows, last_page = parse_search_page(html)
+        if page == 1:
+            last = last_page or 1
+            print(f"{nation} {digit}: 총 {last}쪽")
+        if not path.exists():
+            if not rows:
+                raise CrawlError(f"{nation} {digit} {page}쪽: 곡이 없다")
+            if page < last and len(rows) != PAGE_SIZE:
+                raise CrawlError(f"{nation} {digit} {page}쪽: 곡 {len(rows)}개 (기대 {PAGE_SIZE}개)")
+            tmp = path.with_suffix(".html.tmp")
+            tmp.write_text(html, encoding="utf-8")
+            tmp.replace(path)
+        page += 1
+    return sent
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="crawl.py")
+    sub = ap.add_subparsers(dest="mode", required=True)
+    f = sub.add_parser("backfill-fetch", help="검색 결과 쪽을 파일로 받는다")
+    f.add_argument("--nation", required=True, choices=NATIONS)
+    f.add_argument("--digit", required=True, choices=list("0123456789"))
+    f.add_argument("--pages", type=Path, default=Path("data/pages"))
+    args = ap.parse_args(argv)
+    try:
+        sent = fetch_unit(TJ(), args.nation, args.digit, args.pages)
+        print(f"요청 {sent}회")
+    except CrawlError as e:
+        print(f"오류: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
