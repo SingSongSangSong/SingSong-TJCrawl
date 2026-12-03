@@ -1,0 +1,29 @@
+{
+ "resultCode": "99",
+ "resultMsg": "성공",
+ "resultData": {
+  "items": [
+   {
+    "rank": "1",
+    "pro": 71127,
+    "indexTitle": "꿈꾸던 어른이 되었나요?​",
+    "indexSong": "머무르​",
+    "icongubun": ""
+   },
+   {
+    "rank": "84",
+    "pro": 62438,
+    "indexTitle": "Tears",
+    "indexSong": "소찬휘​",
+    "icongubun": "MR"
+   },
+   {
+    "rank": "100",
+    "pro": 9256,
+    "indexTitle": "​내게 오는 길",
+    "indexSong": "성시경​",
+    "icongubun": ""
+   }
+  ]
+ }
+}

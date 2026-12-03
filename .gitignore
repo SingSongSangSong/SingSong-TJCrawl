@@ -1,3 +1,6 @@
 __pycache__
 .env
 myvenv
+data/
+.venv
+.pytest_cache

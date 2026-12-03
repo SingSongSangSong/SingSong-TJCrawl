@@ -1,0 +1,407 @@
+"""TJ 노래방 곡 목록을 PostgreSQL에 넣는 크롤러."""
+import argparse
+import json
+import os
+import re
+import sys
+import time
+from collections import Counter
+from collections.abc import Iterable
+from dataclasses import dataclass, replace
+from datetime import date, datetime, timedelta
+from datetime import time as dtime
+from pathlib import Path
+from typing import NamedTuple
+from zoneinfo import ZoneInfo
+
+import psycopg
+import requests
+from bs4 import BeautifulSoup
+
+KST = ZoneInfo("Asia/Seoul")
+UNKNOWN_DATE = date(2000, 1, 1)
+NATIONS = ("KOR", "ENG", "JPN")
+KNOWN_ICONS = {"mr", "live", "mv", "exclusive"}
+KNOWN_ICONGUBUN = {"", "MR", "LV", "60", "MEDLEY"}
+
+
+class CrawlError(Exception):
+    """실패로 끝나는 모든 경우."""
+
+
+class Blocked(CrawlError):
+    """403·429."""
+
+
+@dataclass(frozen=True)
+class Song:
+    number: int
+    title: str
+    artist: str
+    is_mr: bool = False
+    is_live: bool = False
+    country: str | None = None
+    published: date | None = None
+
+
+def clean(text: str) -> str:
+    return re.sub(r"\s+", " ", re.sub("[\u200b\ufeff]", "", text)).strip()
+
+
+def get_chosung(text):
+    CHOSUNG_LIST = ['ㄱ','ㄲ','ㄴ','ㄷ','ㄸ','ㄹ','ㅁ','ㅂ','ㅃ',
+                    'ㅅ','ㅆ','ㅇ','ㅈ','ㅉ','ㅊ','ㅋ','ㅌ','ㅍ','ㅎ']
+    result = []
+
+    for char in text:
+        if '가' <= char <= '힣':
+            code = ord(char) - ord('가')
+            chosung_index = code // 588
+            result.append(CHOSUNG_LIST[chosung_index])
+        else:
+            result.append('')  # 비한글은 초성 생략 (또는 ' '도 가능)
+
+    return ''.join(result)
+
+
+def make_song(number: int, title: str, artist: str, **rest) -> Song | None:
+    title, artist = clean(title), clean(artist)
+    if not title or not artist or len(title) > 255 or len(artist) > 255:
+        return None
+    return Song(number, title, artist, **rest)
+
+
+# ── 응답 읽기 ──────────────────────────────────────────────
+
+class Row(NamedTuple):
+    number: int
+    title: str  # 제목·가수는 정리 전 원문
+    artist: str
+    icons: frozenset[str]
+
+
+def parse_search_page(html: str) -> tuple[list[Row], int | None]:
+    """검색 쪽 HTML → (곡 행, 마지막 쪽 번호). 이 쪽이 마지막이면 None."""
+    soup = BeautifulSoup(html, "html.parser")
+    if soup.select_one("ul.chart-list-area") is None:
+        raise CrawlError("검색 결과 틀(ul.chart-list-area)이 없다: 점검 페이지이거나 모양이 바뀌었다")
+    rows = []
+    for ul in soup.select("ul.chart-list-area ul.grid-container.list"):
+        num = ul.select_one(".num2")
+        title = ul.select_one("li.title3 .flex-box > p")
+        artist = ul.select_one("li.title4 p")
+        number = num.get_text(strip=True) if num else ""
+        if not (number.isdecimal() and title and artist):
+            raise CrawlError(f"곡 행에서 번호·제목·가수를 못 찾았다: {str(ul)[:200]}")
+        icons = frozenset(c for p in ul.select("p.ico") for c in p.get("class", []) if c != "ico")
+        rows.append(Row(int(number), title.get_text(), artist.get_text(), icons))
+    link = soup.select_one("li.last-page a")
+    m = re.search(r"goList\('(\d+)'\)", link.get("onclick", "")) if link else None
+    return rows, int(m.group(1)) if m else None
+
+
+def parse_api(body: str) -> list[dict]:
+    try:
+        data = json.loads(body)
+        code, msg = data.get("resultCode"), data.get("resultMsg")
+        items = (data.get("resultData") or {}).get("items")
+    except (ValueError, AttributeError):
+        raise CrawlError(f"JSON이 아닌 응답: {body[:200]!r}") from None
+    if code != "99" or not items:
+        raise CrawlError(f"API 실패: resultCode={code!r} resultMsg={msg!r}")
+    return items
+
+
+def song_from_item(item: dict, country: str | None = None) -> Song | None:
+    try:
+        number = int(item["pro"])
+        title, artist = item["indexTitle"], item["indexSong"]
+        if not (isinstance(title, str) and isinstance(artist, str)):
+            raise TypeError("제목·가수가 문자열이 아니다")
+    except (KeyError, TypeError, ValueError) as e:
+        raise CrawlError(f"API 항목을 읽을 수 없다: {item!r}") from e
+    d = item.get("publishdate")
+    try:
+        published = date.fromisoformat(d) if d else None
+    except (TypeError, ValueError):
+        raise CrawlError(f"publishdate를 읽을 수 없다: {d!r}") from None
+    return make_song(number, title, artist, is_mr=item.get("icongubun") == "MR",
+                     is_live=item.get("icongubun") == "LV", country=country,
+                     published=published)
+
+
+def unknown(values: Iterable[str], known: set[str]) -> dict[str, int]:
+    return dict(Counter(v for v in values if v not in known))
+
+
+USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+)
+TIMEOUT = (10, 120)
+RETRY_WAITS = (10, 30)
+
+
+class TJ:
+    """TJ에 보내는 유일한 통로: 응답마다 2초 쉬고, 오류는 두 번만 다시 보낸다."""
+
+    def __init__(self, session=None, sleep=time.sleep):
+        self.session = session or requests.Session()
+        self.sleep = sleep
+
+    def request(self, method: str, url: str, *, params: dict | None = None,
+                data: dict | None = None) -> str:
+        for attempt in range(len(RETRY_WAITS) + 1):
+            try:
+                r = self.session.request(
+                    method, url, params=params, data=data, timeout=TIMEOUT,
+                    allow_redirects=False, headers={"User-Agent": USER_AGENT})
+                status = r.status_code
+            except requests.RequestException as e:
+                status, err = None, repr(e)
+            else:
+                err = f"HTTP {status}"
+                if 200 <= status < 300:
+                    self.sleep(2)
+                    return r.text
+                if status in (403, 429):
+                    raise Blocked(f"{err} {url}")
+                if status < 500:
+                    raise CrawlError(f"{err} {url}")
+            if attempt == len(RETRY_WAITS):
+                raise CrawlError(f"{err} {url}")
+            self.sleep(RETRY_WAITS[attempt])
+
+
+# ── DB ────────────────────────────────────────────────────
+
+def connect() -> psycopg.Connection:
+    """서버(conf/config.go)와 같은 환경변수 이름. 커밋은 부르는 쪽이 한다."""
+    env = os.environ
+    missing = [k for k in ("DB_HOST", "DB_USER", "DB_PASSWORD", "DB_NAME") if not env.get(k)]
+    if missing:
+        raise CrawlError(f"환경변수가 없다: {', '.join(missing)}")
+    return psycopg.connect(
+        host=env["DB_HOST"], port=env.get("DB_PORT") or "5432", user=env["DB_USER"],
+        password=env["DB_PASSWORD"], dbname=env["DB_NAME"],
+        sslmode=env.get("DB_SSLMODE") or "disable")
+
+
+def insert_songs(conn, songs: Iterable[Song]) -> int:
+    """곡번호가 아직 없는 곡만 넣는다(입력 안에서는 먼저 나온 것). 넣은 행 수."""
+    unique = {}
+    for s in songs:
+        unique.setdefault(s.number, s)
+    if not unique:
+        return 0
+    have = {r[0] for r in conn.execute("SELECT song_number FROM song_info WHERE song_number = ANY(%s)",
+                                       (list(unique),)).fetchall()}
+    new = [s for n, s in unique.items() if n not in have]
+    with conn.cursor() as cur:
+        cur.executemany(
+            "INSERT INTO song_info (song_number, song_name, artist_name, is_mr, is_live, country,"
+            " song_name_chosung, artist_name_chosung, created_at)"
+            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
+            [(s.number, s.title, s.artist, s.is_mr, s.is_live, s.country,
+              get_chosung(s.title), get_chosung(s.artist),
+              datetime.combine(s.published or UNKNOWN_DATE, dtime.min, tzinfo=KST)) for s in new])
+        return cur.rowcount if new else 0
+
+
+def apply_chart(conn, ranked: list[tuple[int, Song]]) -> int:
+    """차트 순위 → tj_score. 빠진 곡은 0. 새로 넣은 행 수."""
+    for rank, _ in ranked:
+        if not 1 <= rank <= 100:
+            raise CrawlError(f"차트 순위가 1~100이 아니다: {rank}")
+    inserted = insert_songs(conn, (s for _, s in ranked))
+    conn.execute("UPDATE song_info SET tj_score = 0 WHERE tj_score <> 0")
+    with conn.cursor() as cur:
+        cur.executemany("UPDATE song_info SET tj_score = (101 - %s) / 100.0 WHERE song_number = %s",
+                        [(rank, s.number) for rank, s in ranked])
+    return inserted
+
+
+# ── 모드 ──────────────────────────────────────────────────────
+
+SEARCH_URL = "https://www.tjmedia.com/song/accompaniment_search"
+PAGE_SIZE = 100
+
+
+def fetch_unit(tj, nation: str, digit: str, root: Path) -> int:
+    """(나라, 숫자) 하나의 검색 결과 쪽을 모두 파일로 저장한다. 받아 둔 쪽은 건너뛴다. 보낸 요청 수."""
+    folder = root / nation / digit
+    folder.mkdir(parents=True, exist_ok=True)
+    sent, page, last = 0, 1, None
+    while last is None or page <= last:
+        path = folder / f"{page:04d}.html"
+        if path.exists():
+            html = path.read_text(encoding="utf-8")
+        else:
+            html = tj.request("GET", SEARCH_URL, params={
+                "pageNo": str(page), "pageRowCnt": str(PAGE_SIZE), "strSotrGubun": "ASC",
+                "strSortType": "", "nationType": nation, "strType": "16", "searchTxt": digit})
+            sent += 1
+        rows, last_page = parse_search_page(html)
+        if page == 1:
+            last = last_page or 1
+            print(f"{nation} {digit}: 총 {last}쪽")
+        if not path.exists():
+            if not rows:
+                raise CrawlError(f"{nation} {digit} {page}쪽: 곡이 없다")
+            if page < last and len(rows) != PAGE_SIZE:
+                raise CrawlError(f"{nation} {digit} {page}쪽: 곡 {len(rows)}개 (기대 {PAGE_SIZE}개)")
+            tmp = path.with_suffix(".html.tmp")
+            tmp.write_text(html, encoding="utf-8")
+            tmp.replace(path)
+        page += 1
+    return sent
+
+
+def build_load(root: Path, dates: Path) -> tuple[list[Song], dict]:
+    """저장된 쪽 파일 + 등록일 목록 → (곡, 요약). DB는 쓰지 않는다."""
+    files = sorted(root.glob("*/*/*.html"))
+    if not files:
+        raise CrawlError(f"쪽 파일이 없다: {root}")
+    for p in files:
+        if p.parent.parent.name not in NATIONS:
+            raise CrawlError(f"알 수 없는 나라 폴더: {p}")
+    files.sort(key=lambda p: (NATIONS.index(p.parent.parent.name), p))
+    songs: dict[int, Song] = {}
+    rows_total = 0
+    dropped: set[int] = set()  # 곡번호 기준으로 센다
+    conflicted: set[int] = set()
+    icons: list[str] = []
+    seen: set[tuple[Path, int]] = set()  # (단위 폴더, 곡번호)
+    dup_in_unit: Counter[str] = Counter()
+    for p in files:
+        rows, _ = parse_search_page(p.read_text(encoding="utf-8"))
+        if not rows:
+            raise CrawlError(f"곡이 없는 쪽 파일: {p}")
+        nation = p.parent.parent.name
+        for r in rows:
+            rows_total += 1
+            icons.extend(r.icons)
+            if (p.parent, r.number) in seen:
+                dup_in_unit[f"{nation}/{p.parent.name}"] += 1
+            seen.add((p.parent, r.number))
+            s = make_song(r.number, r.title, r.artist, is_mr="mr" in r.icons,
+                          is_live="live" in r.icons, country=nation)
+            if s is None:
+                dropped.add(r.number)
+            elif r.number not in songs:
+                songs[r.number] = s
+            elif songs[r.number].country != nation:
+                conflicted.add(r.number)
+    if not dates.is_file():
+        raise CrawlError(f"등록일 파일이 없다: {dates}")
+    date_only = 0
+    for item in parse_api(dates.read_text(encoding="utf-8")):
+        s = song_from_item(item)
+        if s is None:
+            dropped.add(int(item["pro"]))
+        elif s.number in songs:
+            songs[s.number] = replace(songs[s.number], published=s.published)
+        else:
+            songs[s.number] = s
+            date_only += 1
+    out = list(songs.values())
+    summary = {
+        "files": len(files), "units": len({p.parent for p in files}), "rows": rows_total, "songs": len(out),
+        "by_country": dict(Counter(s.country for s in out)),
+        "mr": sum(s.is_mr for s in out), "live": sum(s.is_live for s in out),
+        "dated": sum(s.published is not None for s in out), "date_only": date_only,
+        "nation_conflicts": len(conflicted), "dropped": len(dropped),
+        "unknown_icons": unknown(icons, KNOWN_ICONS), "dup_in_unit": dict(dup_in_unit),
+    }
+    return out, summary
+
+
+def run_load(conn, root: Path, dates: Path, dry_run: bool) -> dict:
+    """커밋은 하지 않는다. 요약을 출력하고 돌려준다."""
+    songs, summary = build_load(root, dates)
+    for k, v in summary.items():
+        print(f"{k}: {v}")
+    if not dry_run:
+        summary["inserted"] = insert_songs(conn, songs)
+        summary["skipped"] = len(songs) - summary["inserted"]
+        print(f"inserted: {summary['inserted']}\nskipped: {summary['skipped']}")
+    return summary
+
+
+NEW_URL = "https://www.tjmedia.com/legacy/api/newSongOfMonth"
+CHART_URL = "https://www.tjmedia.com/legacy/api/topAndHot100"
+
+
+def warn_unknown_icongubun(items: list[dict]) -> None:
+    odd = unknown((str(i.get("icongubun", "")) for i in items), KNOWN_ICONGUBUN)
+    if odd:
+        print(f"경고: 처음 보는 icongubun {odd}")
+
+
+def run_new(conn, tj, today: date) -> int:
+    """지난달 신곡을 넣는다. 커밋은 하지 않는다. 새로 넣은 수."""
+    last_month = today.replace(day=1) - timedelta(days=1)
+    items = parse_api(tj.request("POST", NEW_URL, data={"searchYm": last_month.strftime("%Y%m")}))
+    warn_unknown_icongubun(items)
+    songs = [s for s in map(song_from_item, items) if s]
+    if not songs:
+        raise CrawlError("신곡에 쓸 수 있는 곡이 없다")
+    inserted = insert_songs(conn, songs)
+    print(f"받은 곡 {len(items)}, 넣은 곡 {inserted}, 글자 문제로 뺀 곡 {len(items) - len(songs)}")
+    return inserted
+
+
+def run_chart(conn, tj, today: date) -> int:
+    """주간 TOP100을 tj_score로 반영한다. 커밋은 하지 않는다. 새로 넣은 수."""
+    items = parse_api(tj.request("POST", CHART_URL, data={
+        "chartType": "TOP", "searchStartDate": (today - timedelta(days=30)).isoformat(),
+        "searchEndDate": today.isoformat(), "strType": "1"}))
+    warn_unknown_icongubun(items)
+    ranked = []
+    for item in items:
+        if song := song_from_item(item, country="KOR"):
+            try:
+                ranked.append((int(item["rank"]), song))
+            except (KeyError, TypeError, ValueError) as e:
+                raise CrawlError(f"차트 순위를 읽을 수 없다: {e!r}") from e
+    if not ranked:  # apply_chart가 빠진 곡을 전부 0으로 만들기 때문에 빈 차트는 막는다
+        raise CrawlError("차트에 쓸 수 있는 곡이 없다")
+    inserted = apply_chart(conn, ranked)
+    print(f"받은 곡 {len(items)}, 넣은 곡 {inserted}, 글자 문제로 뺀 곡 {len(items) - len(ranked)}")
+    return inserted
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="crawl.py")
+    sub = ap.add_subparsers(dest="mode", required=True)
+    f = sub.add_parser("backfill-fetch", help="검색 결과 쪽을 파일로 받는다")
+    f.add_argument("--nation", required=True, choices=NATIONS)
+    f.add_argument("--digit", required=True, choices=list("0123456789"))
+    f.add_argument("--pages", type=Path, default=Path("data/pages"))
+    l = sub.add_parser("backfill-load", help="저장된 쪽 파일을 DB에 넣는다")
+    l.add_argument("--dry-run", action="store_true")
+    l.add_argument("--pages", type=Path, default=Path("data/pages"))
+    l.add_argument("--dates", type=Path, default=Path("data/audit-2026-12-03/newsong_201001.body"))
+    sub.add_parser("new", help="지난달 신곡을 넣는다")
+    sub.add_parser("chart", help="주간 TOP100을 tj_score에 반영한다")
+    args = ap.parse_args(argv)
+    try:
+        if args.mode == "backfill-fetch":
+            print(f"요청 {fetch_unit(TJ(), args.nation, args.digit, args.pages)}회")
+        elif args.mode in ("new", "chart"):
+            with connect() as conn:  # DB 설정 오류가 TJ 요청보다 먼저 드러나도록 먼저 연결
+                run = run_new if args.mode == "new" else run_chart
+                run(conn, TJ(), datetime.now(KST).date())
+        elif args.dry_run:
+            run_load(None, args.pages, args.dates, True)
+        else:
+            with connect() as conn:  # 정상 종료 시 커밋, 예외 시 되돌림
+                run_load(conn, args.pages, args.dates, False)
+    except CrawlError as e:
+        print(f"오류: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
