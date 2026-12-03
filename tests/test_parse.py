@@ -67,3 +67,16 @@ def test_api_failure_raises(body):
 
 def test_unknown_counts_only_values_outside_known():
     assert crawl.unknown(["", "MR", "NEW", "NEW"], crawl.KNOWN_ICONGUBUN) == {"NEW": 2}
+
+
+@pytest.mark.parametrize("d", ["2026-13-40", 20261203])
+def test_api_bad_publishdate_raises(d):
+    item = {"pro": 1, "indexTitle": "a", "indexSong": "b", "publishdate": d}
+    with pytest.raises(crawl.CrawlError):
+        crawl.song_from_item(item)
+
+
+def test_search_row_non_numeric_number_raises():
+    html = read("search_one_mr.html").replace("62485", "abc")
+    with pytest.raises(crawl.CrawlError):
+        crawl.parse_search_page(html)

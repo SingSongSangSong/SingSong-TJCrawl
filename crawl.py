@@ -82,10 +82,11 @@ def parse_search_page(html: str) -> tuple[list[Row], int | None]:
         num = ul.select_one(".num2")
         title = ul.select_one("li.title3 .flex-box > p")
         artist = ul.select_one("li.title4 p")
-        if not (num and title and artist):
+        number = num.get_text(strip=True) if num else ""
+        if not (number.isdecimal() and title and artist):
             raise CrawlError(f"곡 행에서 번호·제목·가수를 못 찾았다: {str(ul)[:200]}")
         icons = frozenset(c for p in ul.select("p.ico") for c in p.get("class", []) if c != "ico")
-        rows.append(Row(int(num.get_text(strip=True)), title.get_text(), artist.get_text(), icons))
+        rows.append(Row(int(number), title.get_text(), artist.get_text(), icons))
     link = soup.select_one("li.last-page a")
     m = re.search(r"goList\('(\d+)'\)", link.get("onclick", "")) if link else None
     return rows, int(m.group(1)) if m else None
@@ -110,9 +111,13 @@ def song_from_item(item: dict, country: str | None = None) -> Song | None:
     except (KeyError, TypeError, ValueError) as e:
         raise CrawlError(f"API 항목을 읽을 수 없다: {item!r}") from e
     d = item.get("publishdate")
+    try:
+        published = date.fromisoformat(d) if d else None
+    except (TypeError, ValueError):
+        raise CrawlError(f"publishdate를 읽을 수 없다: {d!r}") from None
     return make_song(number, title, artist, is_mr=item.get("icongubun") == "MR",
                      is_live=item.get("icongubun") == "LV", country=country,
-                     published=date.fromisoformat(d) if d else None)
+                     published=published)
 
 
 def unknown(values: Iterable[str], known: set[str]) -> dict[str, int]:
