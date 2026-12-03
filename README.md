@@ -1,2 +1,72 @@
 # SingSong-TJCrawl
-daily crawling for new songs
+
+TJ미디어 노래방 곡 목록을 PostgreSQL `song_info`에 넣는 크롤러. 코드는 `crawl.py` 하나다.
+
+```
+python crawl.py <모드>
+```
+
+## 모드
+
+| 모드 | 하는 일 | 어디서 | TJ 요청 |
+|---|---|---|---|
+| `new` | 지난달~오늘 신곡 넣기 | CronJob, 매일 | 1번 |
+| `chart` | 가요 TOP100을 `tj_score`에 반영 | CronJob, 매주 | 1번 |
+| `backfill-fetch --nation N --digit D` | 검색 결과 쪽을 받아 `data/pages`에 저장 (DB 안 씀) | 손으로, 한 번 | 쪽 수만큼 |
+| `backfill-load [--dry-run]` | 저장한 파일을 읽어 DB에 넣기 | 손으로, 한 번 | 0번 |
+
+`N`은 `KOR`, `ENG`, `JPN`, `D`는 `0`~`9`다. `new`와 `chart`는 이미지 진입점이 `python crawl.py`라서 CronJob에서는 `args: ["new"]`, `["chart"]`만 준다. 이미지는 UID 65532로 돈다.
+
+## 환경변수
+
+서버와 같은 이름이다. `backfill-fetch`는 필요 없다.
+
+| 이름 | 비고 |
+|---|---|
+| `DB_HOST` | 필수 |
+| `DB_PORT` | 기본 5432 |
+| `DB_USER` | 필수 |
+| `DB_PASSWORD` | 필수 |
+| `DB_NAME` | 필수 |
+| `DB_SSLMODE` | 기본 `disable`. 맥에서 클러스터 DB로 넣을 때는 `require` |
+
+## 테스트
+
+로컬 DB를 띄우고 실행한다. `TEST_DATABASE_URL`이 없으면 DB 테스트가 건너뛰어지므로 꼭 준다.
+
+```bash
+docker run -d --rm --name tjcrawl-pg -e POSTGRES_PASSWORD=postgres -p 54329:5432 postgres:18
+uv venv --python 3.13 .venv && uv pip install --python .venv/bin/python -r requirements.txt -r requirements-dev.txt
+TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:54329/postgres .venv/bin/pytest -q
+```
+
+테스트는 TJ에 요청하지 않는다.
+
+## TJ에 부담을 주지 않는 규칙
+
+- 요청 사이 2초 이상. 스레드·비동기 없음.
+- 동시 실행 금지. 두 터미널에서 같이 돌리지 않는다.
+- 403·429가 나오면 프로그램이 바로 끝난다. 그날은 멈추고 다시 시도하지 않는다.
+
+## `data/`는 커밋하지 않는다
+
+이 레포는 공개다. `data/`(받은 쪽, 곡 목록)는 `.gitignore`에 있다. 커밋 전에 `git status --short`에 `data/`가 없는지 본다.
+
+## 전체 채우기 (한 번만)
+
+1. `python crawl.py backfill-fetch --nation KOR --digit 1`만 먼저 돌린다. 쪽 수가 예상(약 200~330쪽)과 비슷한지, MR 표시가 읽히는지 본다.
+2. 문제가 없으면 나머지를 한 단위씩 돌린다. 단위는 (나라, 숫자) 30개다. 단위 사이에 5분을 쉬고, 나라별로 날을 나눈다. 받은 파일은 다시 요청하지 않으므로 끊겨도 같은 명령을 다시 돌리면 이어진다.
+3. `python crawl.py backfill-load --dry-run`으로 요약을 보고 숫자를 확인한다.
+4. `python crawl.py backfill-load`로 넣는다. 여러 번 돌려도 결과가 같다.
+5. `new`, `chart` CronJob을 켠다.
+
+맥에서 클러스터 DB로 넣을 때는 `kubectl port-forward`로 DB를 열고, `DB_HOST=localhost`와 `DB_SSLMODE=require`를 준다.
+
+### 멈추는 조건
+
+| 상황 | 처리 |
+|---|---|
+| 1쪽이 100곡이 아니다 | 프로그램이 스스로 멈춘다. 요청 수가 6배가 되므로 계속하지 말고 확인한다 |
+| `KOR`의 쪽 수가 전체(약 331쪽)와 같다 | 국가 필터가 안 먹는 것이다. 국가 없이 전체를 한 번 훑고 `country`는 NULL로 둔다 |
+| 단위별 쪽 수의 합이 4,500을 넘을 것 같다 | 더 받지 않고 멈춘다. 받은 파일은 그대로 둔다. (예상 합계는 3,000~3,400쪽. 이 확인은 사람이 한다) |
+| `backfill-load` 요약의 `unknown_icons`, `date_only`가 크다 | 넣기 전에 원인을 본다. `date_only`가 크면 훑기에 구멍이 있는 것이고, `unknown_icons`는 표시 이름을 맞춰 고친다 |
