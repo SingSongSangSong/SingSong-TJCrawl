@@ -1,6 +1,7 @@
 """TJ 노래방 곡 목록을 PostgreSQL에 넣는 크롤러."""
 import json
 import re
+import time
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -8,6 +9,7 @@ from datetime import date
 from typing import NamedTuple
 from zoneinfo import ZoneInfo
 
+import requests
 from bs4 import BeautifulSoup
 
 KST = ZoneInfo("Asia/Seoul")
@@ -122,3 +124,42 @@ def song_from_item(item: dict, country: str | None = None) -> Song | None:
 
 def unknown(values: Iterable[str], known: set[str]) -> dict[str, int]:
     return dict(Counter(v for v in values if v not in known))
+
+
+USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+)
+TIMEOUT = (10, 120)
+RETRY_WAITS = (10, 30)
+
+
+class TJ:
+    """TJ에 보내는 유일한 통로: 응답마다 2초 쉬고, 오류는 두 번만 다시 보낸다."""
+
+    def __init__(self, session=None, sleep=time.sleep):
+        self.session = session or requests.Session()
+        self.sleep = sleep
+
+    def request(self, method: str, url: str, *, params: dict | None = None,
+                data: dict | None = None) -> str:
+        for attempt in range(len(RETRY_WAITS) + 1):
+            try:
+                r = self.session.request(
+                    method, url, params=params, data=data, timeout=TIMEOUT,
+                    headers={"User-Agent": USER_AGENT})
+                status = r.status_code
+            except requests.RequestException as e:
+                status, err = None, repr(e)
+            else:
+                err = f"HTTP {status}"
+                if 200 <= status < 300:
+                    self.sleep(2)
+                    return r.text
+                if status in (403, 429):
+                    raise Blocked(f"{err} {url}")
+                if status < 500:
+                    raise CrawlError(f"{err} {url}")
+            if attempt == len(RETRY_WAITS):
+                raise CrawlError(f"{err} {url}")
+            self.sleep(RETRY_WAITS[attempt])
