@@ -1,6 +1,3 @@
-requests
-beautifulsoup4
-python-dotenv
-pymysql
-fuzzywuzzy
-python-Levenshtein
+requests==2.34.2
+beautifulsoup4==4.15.0
+psycopg[binary]==3.3.9
