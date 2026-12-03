@@ -348,10 +348,15 @@ def run_chart(conn, tj, today: date) -> int:
         "chartType": "TOP", "searchStartDate": (today - timedelta(days=30)).isoformat(),
         "searchEndDate": today.isoformat(), "strType": "1"}))
     warn_unknown_icongubun(items)
-    try:
-        ranked = [(int(i["rank"]), s) for i in items if (s := song_from_item(i, country="KOR"))]
-    except (KeyError, TypeError, ValueError) as e:
-        raise CrawlError(f"차트 순위를 읽을 수 없다: {e!r}") from e
+    ranked = []
+    for item in items:
+        if song := song_from_item(item, country="KOR"):
+            try:
+                ranked.append((int(item["rank"]), song))
+            except (KeyError, TypeError, ValueError) as e:
+                raise CrawlError(f"차트 순위를 읽을 수 없다: {e!r}") from e
+    if not ranked:  # apply_chart가 빠진 곡을 전부 0으로 만들기 때문에 빈 차트는 막는다
+        raise CrawlError("차트에 쓸 수 있는 곡이 없다")
     inserted = apply_chart(conn, ranked)
     print(f"받은 곡 {len(items)}, 넣은 곡 {inserted}, 글자 문제로 뺀 곡 {len(items) - len(ranked)}")
     return inserted

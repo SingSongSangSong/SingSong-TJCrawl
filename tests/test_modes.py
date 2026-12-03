@@ -72,3 +72,18 @@ def test_main_fails_before_any_request_when_db_env_missing(monkeypatch):
     monkeypatch.setattr(crawl, "TJ", NoTJ)
     assert crawl.main(["new"]) == 1
     assert crawl.main(["chart"]) == 1
+
+
+def chart_body(item):
+    return '{"resultCode":"99","resultData":{"items":[%s]}}' % item
+
+
+@pytest.mark.parametrize("item", [
+    '{"rank":"1","pro":5,"indexTitle":"\\u200b","indexSong":"b","icongubun":""}',
+    '{"rank":"abc","pro":5,"indexTitle":"a","indexSong":"b","icongubun":""}',
+])
+def test_chart_unusable_response_fails_and_keeps_scores(conn, item):
+    crawl.run_chart(conn, FakeTJ(read("chart.json")), date(2026, 12, 3))
+    with pytest.raises(crawl.CrawlError):
+        crawl.run_chart(conn, FakeTJ(chart_body(item)), date(2026, 12, 10))
+    assert [round(s, 2) for (s,) in rows(conn, "tj_score")] == [0.01, 0.17, 1.0]
