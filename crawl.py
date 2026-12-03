@@ -1,14 +1,17 @@
 """TJ 노래방 곡 목록을 PostgreSQL에 넣는 크롤러."""
 import json
+import os
 import re
 import time
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
+from datetime import time as dtime
 from typing import NamedTuple
 from zoneinfo import ZoneInfo
 
+import psycopg
 import requests
 from bs4 import BeautifulSoup
 
@@ -163,3 +166,51 @@ class TJ:
             if attempt == len(RETRY_WAITS):
                 raise CrawlError(f"{err} {url}")
             self.sleep(RETRY_WAITS[attempt])
+
+
+# ── DB ────────────────────────────────────────────────────
+
+def connect() -> psycopg.Connection:
+    """서버(conf/config.go)와 같은 환경변수 이름. 커밋은 부르는 쪽이 한다."""
+    env = os.environ
+    missing = [k for k in ("DB_HOST", "DB_USER", "DB_PASSWORD", "DB_NAME") if not env.get(k)]
+    if missing:
+        raise CrawlError(f"환경변수가 없다: {', '.join(missing)}")
+    return psycopg.connect(
+        host=env["DB_HOST"], port=env.get("DB_PORT") or "5432", user=env["DB_USER"],
+        password=env["DB_PASSWORD"], dbname=env["DB_NAME"],
+        sslmode=env.get("DB_SSLMODE") or "disable")
+
+
+def insert_songs(conn, songs: Iterable[Song]) -> int:
+    """곡번호가 아직 없는 곡만 넣는다(입력 안에서는 먼저 나온 것). 넣은 행 수."""
+    unique = {}
+    for s in songs:
+        unique.setdefault(s.number, s)
+    if not unique:
+        return 0
+    have = conn.execute("SELECT song_number FROM song_info WHERE song_number = ANY(%s)",
+                        (list(unique),)).fetchall()
+    new = [s for n, s in unique.items() if (n,) not in have]
+    with conn.cursor() as cur:
+        cur.executemany(
+            "INSERT INTO song_info (song_number, song_name, artist_name, is_mr, is_live, country,"
+            " song_name_chosung, artist_name_chosung, created_at)"
+            " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
+            [(s.number, s.title, s.artist, s.is_mr, s.is_live, s.country,
+              get_chosung(s.title), get_chosung(s.artist),
+              datetime.combine(s.published or UNKNOWN_DATE, dtime.min, tzinfo=KST)) for s in new])
+        return cur.rowcount if new else 0
+
+
+def apply_chart(conn, ranked: list[tuple[int, Song]]) -> int:
+    """차트 순위 → tj_score. 빠진 곡은 0. 새로 넣은 행 수."""
+    for rank, _ in ranked:
+        if not 1 <= rank <= 100:
+            raise CrawlError(f"차트 순위가 1~100이 아니다: {rank}")
+    inserted = insert_songs(conn, (s for _, s in ranked))
+    conn.execute("UPDATE song_info SET tj_score = 0 WHERE tj_score <> 0")
+    with conn.cursor() as cur:
+        cur.executemany("UPDATE song_info SET tj_score = (101 - %s) / 100.0 WHERE song_number = %s",
+                        [(rank, s.number) for rank, s in ranked])
+    return inserted
