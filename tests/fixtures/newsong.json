@@ -1,0 +1,29 @@
+{
+ "resultCode": "99",
+ "resultMsg": "성공",
+ "resultData": {
+  "items": [
+   {
+    "pro": 91185,
+    "indexTitle": "​대운이 온다",
+    "indexSong": "미소 린",
+    "icongubun": "",
+    "publishdate": "2026-12-03"
+   },
+   {
+    "pro": 91184,
+    "indexTitle": "모데미 꽃 (내 사랑을 지켜주세요-꽃말)​",
+    "indexSong": "​미소 린​",
+    "icongubun": "",
+    "publishdate": "2026-12-03"
+   },
+   {
+    "pro": 71627,
+    "indexTitle": "​몰래 웁니다",
+    "indexSong": "​오승근",
+    "icongubun": "",
+    "publishdate": "2026-12-01"
+   }
+  ]
+ }
+}

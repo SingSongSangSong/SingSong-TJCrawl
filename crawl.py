@@ -1,12 +1,20 @@
 """TJ 노래방 곡 목록을 PostgreSQL에 넣는 크롤러."""
+import json
 import re
+from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date
+from typing import NamedTuple
 from zoneinfo import ZoneInfo
+
+from bs4 import BeautifulSoup
 
 KST = ZoneInfo("Asia/Seoul")
 UNKNOWN_DATE = date(2000, 1, 1)
 NATIONS = ("KOR", "ENG", "JPN")
+KNOWN_ICONS = {"mr", "live", "mv", "exclusive"}
+KNOWN_ICONGUBUN = {"", "MR", "LV", "60", "MEDLEY"}
 
 
 class CrawlError(Exception):
@@ -53,3 +61,59 @@ def make_song(number: int, title: str, artist: str, **rest) -> Song | None:
     if not title or not artist or len(title) > 255 or len(artist) > 255:
         return None
     return Song(number, title, artist, **rest)
+
+
+# ── 응답 읽기 ──────────────────────────────────────────────
+
+class Row(NamedTuple):
+    number: int
+    title: str  # 제목·가수는 정리 전 원문
+    artist: str
+    icons: frozenset[str]
+
+
+def parse_search_page(html: str) -> tuple[list[Row], int | None]:
+    """검색 쪽 HTML → (곡 행, 마지막 쪽 번호). 이 쪽이 마지막이면 None."""
+    soup = BeautifulSoup(html, "html.parser")
+    if soup.select_one("ul.chart-list-area") is None:
+        raise CrawlError("검색 결과 틀(ul.chart-list-area)이 없다: 점검 페이지이거나 모양이 바뀌었다")
+    rows = []
+    for ul in soup.select("ul.chart-list-area ul.grid-container.list"):
+        num = ul.select_one(".num2")
+        title = ul.select_one("li.title3 .flex-box > p")
+        artist = ul.select_one("li.title4 p")
+        if not (num and title and artist):
+            raise CrawlError(f"곡 행에서 번호·제목·가수를 못 찾았다: {str(ul)[:200]}")
+        icons = frozenset(c for p in ul.select("p.ico") for c in p.get("class", []) if c != "ico")
+        rows.append(Row(int(num.get_text(strip=True)), title.get_text(), artist.get_text(), icons))
+    link = soup.select_one("li.last-page a")
+    m = re.search(r"goList\('(\d+)'\)", link.get("onclick", "")) if link else None
+    return rows, int(m.group(1)) if m else None
+
+
+def parse_api(body: str) -> list[dict]:
+    try:
+        data = json.loads(body)
+        code, msg = data.get("resultCode"), data.get("resultMsg")
+        items = (data.get("resultData") or {}).get("items")
+    except (ValueError, AttributeError):
+        raise CrawlError(f"JSON이 아닌 응답: {body[:200]!r}") from None
+    if code != "99" or not items:
+        raise CrawlError(f"API 실패: resultCode={code!r} resultMsg={msg!r}")
+    return items
+
+
+def song_from_item(item: dict, country: str | None = None) -> Song | None:
+    try:
+        number = int(item["pro"])
+        title, artist = item["indexTitle"], item["indexSong"]
+    except (KeyError, TypeError, ValueError) as e:
+        raise CrawlError(f"API 항목을 읽을 수 없다: {item!r}") from e
+    d = item.get("publishdate")
+    return make_song(number, title, artist, is_mr=item.get("icongubun") == "MR",
+                     is_live=item.get("icongubun") == "LV", country=country,
+                     published=date.fromisoformat(d) if d else None)
+
+
+def unknown(values: Iterable[str], known: set[str]) -> dict[str, int]:
+    return dict(Counter(v for v in values if v not in known))
