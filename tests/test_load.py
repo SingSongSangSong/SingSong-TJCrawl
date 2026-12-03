@@ -104,3 +104,23 @@ def test_main_dry_run_needs_no_db(sample, monkeypatch, capsys):
     root, dates = sample
     assert crawl.main(["backfill-load", "--dry-run", "--pages", str(root), "--dates", str(dates)]) == 0
     assert "date_only" in capsys.readouterr().out
+
+
+def test_nation_conflicts_count_songs_not_rows(tmp_path):
+    root = tmp_path / "pages"
+    write(root, "KOR", "1", [10])
+    write(root, "ENG", "1", [10])
+    write(root, "ENG", "2", [10])
+    _, summary = crawl.build_load(root, dates_file(tmp_path, [item(1, "2024-01-01")]))
+    assert summary["nation_conflicts"] == 1
+
+
+def test_dropped_counts_songs_not_rows(tmp_path):
+    root = tmp_path / "pages"
+    for digit in "12":
+        path = root / "KOR" / digit / "0001.html"
+        path.parent.mkdir(parents=True)
+        path.write_text(search_html([20]).replace("제목20", "​"), encoding="utf-8")
+    write(root, "KOR", "3", [21])
+    _, summary = crawl.build_load(root, dates_file(tmp_path, [item(20, "2024-01-01", "​")]))
+    assert summary["dropped"] == 1

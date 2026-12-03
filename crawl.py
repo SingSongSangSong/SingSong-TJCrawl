@@ -265,7 +265,9 @@ def build_load(root: Path, dates: Path) -> tuple[list[Song], dict]:
             raise CrawlError(f"알 수 없는 나라 폴더: {p}")
     files.sort(key=lambda p: (NATIONS.index(p.parent.parent.name), p))
     songs: dict[int, Song] = {}
-    rows_total = dropped = conflicts = 0
+    rows_total = 0
+    dropped: set[int] = set()  # 곡번호 기준으로 센다
+    conflicted: set[int] = set()
     icons: list[str] = []
     for p in files:
         rows, _ = parse_search_page(p.read_text(encoding="utf-8"))
@@ -278,18 +280,18 @@ def build_load(root: Path, dates: Path) -> tuple[list[Song], dict]:
             s = make_song(r.number, r.title, r.artist, is_mr="mr" in r.icons,
                           is_live="live" in r.icons, country=nation)
             if s is None:
-                dropped += 1
+                dropped.add(r.number)
             elif r.number not in songs:
                 songs[r.number] = s
             elif songs[r.number].country != nation:
-                conflicts += 1
+                conflicted.add(r.number)
     if not dates.is_file():
         raise CrawlError(f"등록일 파일이 없다: {dates}")
     date_only = 0
     for item in parse_api(dates.read_text(encoding="utf-8")):
         s = song_from_item(item)
         if s is None:
-            dropped += 1
+            dropped.add(int(item["pro"]))
         elif s.number in songs:
             songs[s.number] = replace(songs[s.number], published=s.published)
         else:
@@ -301,7 +303,7 @@ def build_load(root: Path, dates: Path) -> tuple[list[Song], dict]:
         "by_country": dict(Counter(s.country for s in out)),
         "mr": sum(s.is_mr for s in out), "live": sum(s.is_live for s in out),
         "dated": sum(s.published is not None for s in out), "date_only": date_only,
-        "nation_conflicts": conflicts, "dropped": dropped,
+        "nation_conflicts": len(conflicted), "dropped": len(dropped),
         "unknown_icons": unknown(icons, KNOWN_ICONS),
     }
     return out, summary
