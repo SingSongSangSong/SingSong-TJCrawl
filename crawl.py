@@ -45,7 +45,7 @@ class Song:
 
 
 def clean(text: str) -> str:
-    return re.sub(r"\s+", " ", re.sub("[​﻿]", "", text)).strip()
+    return re.sub(r"\s+", " ", re.sub("[\u200b\ufeff]", "", text)).strip()
 
 
 def get_chosung(text):
@@ -116,6 +116,8 @@ def song_from_item(item: dict, country: str | None = None) -> Song | None:
     try:
         number = int(item["pro"])
         title, artist = item["indexTitle"], item["indexSong"]
+        if not (isinstance(title, str) and isinstance(artist, str)):
+            raise TypeError("제목·가수가 문자열이 아니다")
     except (KeyError, TypeError, ValueError) as e:
         raise CrawlError(f"API 항목을 읽을 수 없다: {item!r}") from e
     d = item.get("publishdate")
@@ -153,7 +155,7 @@ class TJ:
             try:
                 r = self.session.request(
                     method, url, params=params, data=data, timeout=TIMEOUT,
-                    headers={"User-Agent": USER_AGENT})
+                    allow_redirects=False, headers={"User-Agent": USER_AGENT})
                 status = r.status_code
             except requests.RequestException as e:
                 status, err = None, repr(e)
@@ -269,6 +271,8 @@ def build_load(root: Path, dates: Path) -> tuple[list[Song], dict]:
     dropped: set[int] = set()  # 곡번호 기준으로 센다
     conflicted: set[int] = set()
     icons: list[str] = []
+    seen: set[tuple[Path, int]] = set()  # (단위 폴더, 곡번호)
+    dup_in_unit: Counter[str] = Counter()
     for p in files:
         rows, _ = parse_search_page(p.read_text(encoding="utf-8"))
         if not rows:
@@ -277,6 +281,9 @@ def build_load(root: Path, dates: Path) -> tuple[list[Song], dict]:
         for r in rows:
             rows_total += 1
             icons.extend(r.icons)
+            if (p.parent, r.number) in seen:
+                dup_in_unit[f"{nation}/{p.parent.name}"] += 1
+            seen.add((p.parent, r.number))
             s = make_song(r.number, r.title, r.artist, is_mr="mr" in r.icons,
                           is_live="live" in r.icons, country=nation)
             if s is None:
@@ -299,12 +306,12 @@ def build_load(root: Path, dates: Path) -> tuple[list[Song], dict]:
             date_only += 1
     out = list(songs.values())
     summary = {
-        "files": len(files), "rows": rows_total, "songs": len(out),
+        "files": len(files), "units": len({p.parent for p in files}), "rows": rows_total, "songs": len(out),
         "by_country": dict(Counter(s.country for s in out)),
         "mr": sum(s.is_mr for s in out), "live": sum(s.is_live for s in out),
         "dated": sum(s.published is not None for s in out), "date_only": date_only,
         "nation_conflicts": len(conflicted), "dropped": len(dropped),
-        "unknown_icons": unknown(icons, KNOWN_ICONS),
+        "unknown_icons": unknown(icons, KNOWN_ICONS), "dup_in_unit": dict(dup_in_unit),
     }
     return out, summary
 
@@ -337,6 +344,8 @@ def run_new(conn, tj, today: date) -> int:
     items = parse_api(tj.request("POST", NEW_URL, data={"searchYm": last_month.strftime("%Y%m")}))
     warn_unknown_icongubun(items)
     songs = [s for s in map(song_from_item, items) if s]
+    if not songs:
+        raise CrawlError("신곡에 쓸 수 있는 곡이 없다")
     inserted = insert_songs(conn, songs)
     print(f"받은 곡 {len(items)}, 넣은 곡 {inserted}, 글자 문제로 뺀 곡 {len(items) - len(songs)}")
     return inserted

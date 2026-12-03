@@ -80,3 +80,10 @@ def test_search_row_non_numeric_number_raises():
     html = read("search_one_mr.html").replace("62485", "abc")
     with pytest.raises(crawl.CrawlError):
         crawl.parse_search_page(html)
+
+
+@pytest.mark.parametrize("field,value", [("indexTitle", None), ("indexSong", 5)])
+def test_api_non_string_title_or_artist_raises(field, value):
+    item = {"pro": 1, "indexTitle": "a", "indexSong": "b", field: value}
+    with pytest.raises(crawl.CrawlError):
+        crawl.song_from_item(item)

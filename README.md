@@ -54,9 +54,9 @@ TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:54329/postgres .venv/
 
 ## 전체 채우기 (한 번만)
 
-1. `python crawl.py backfill-fetch --nation KOR --digit 1`만 먼저 돌린다. 쪽 수가 예상(약 200~330쪽)과 비슷한지, MR 표시가 읽히는지 본다.
-2. 문제가 없으면 나머지를 한 단위씩 돌린다. 단위는 (나라, 숫자) 30개다. 단위 사이에 5분을 쉬고, 나라별로 날을 나눈다. 받은 파일은 다시 요청하지 않으므로 끊겨도 같은 명령을 다시 돌리면 이어진다.
-3. `python crawl.py backfill-load --dry-run`으로 요약을 보고 숫자를 확인한다.
+1. `python crawl.py backfill-fetch --nation KOR --digit 1`만 먼저 돌린다. 쪽 수가 331쪽보다 확실히 적어야 한다(예상은 약 200~300쪽). 331쪽이면 국가 필터가 안 먹는 것이니 멈춘다. 끝나면 `backfill-load --dry-run`을 돌려 `mr`이 0이 아닌지, `unknown_icons`가 비었는지 본다.
+2. 문제가 없으면 나머지를 한 단위씩 돌린다. 단위는 (나라, 숫자) 30개다. 단위 사이에 5분을 쉬고, 나라별로 날을 나눈다. 반복문으로 돌릴 때는 첫 오류에서 멈추도록 `|| break`를 붙인다(예: `python crawl.py backfill-fetch --nation KOR --digit $d || break`). 어떤 오류든 바로 다시 돌리지 말고 메시지를 먼저 읽는다. 받은 파일은 다시 요청하지 않으므로 끊겨도 같은 명령을 다시 돌리면 이어진다.
+3. `python crawl.py backfill-load --dry-run`으로 요약을 보고 숫자를 확인한다. 등록일 파일이 필요하다. `--dates`로 준다(기본 `data/audit-2026-12-03/newsong_201001.body`). 이 파일은 내 컴퓨터에만 있고 레포에는 없다.
 4. `python crawl.py backfill-load`로 넣는다. 여러 번 돌려도 결과가 같다.
 5. `new`, `chart` CronJob을 켠다.
 
@@ -67,6 +67,11 @@ TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:54329/postgres .venv/
 | 상황 | 처리 |
 |---|---|
 | 1쪽이 100곡이 아니다 | 프로그램이 스스로 멈춘다. 요청 수가 6배가 되므로 계속하지 말고 확인한다 |
-| `KOR`의 쪽 수가 전체(약 331쪽)와 같다 | 국가 필터가 안 먹는 것이다. 국가 없이 전체를 한 번 훑고 `country`는 NULL로 둔다 |
+| `KOR`의 쪽 수가 전체(약 331쪽)와 같다 | 국가 필터가 안 먹는 것이다. 멈춘다 — 코드 수정이 필요하다 |
 | 단위별 쪽 수의 합이 4,500을 넘을 것 같다 | 더 받지 않고 멈춘다. 받은 파일은 그대로 둔다. (예상 합계는 3,000~3,400쪽. 이 확인은 사람이 한다) |
 | `backfill-load` 요약의 `unknown_icons`, `date_only`가 크다 | 넣기 전에 원인을 본다. `date_only`가 크면 훑기에 구멍이 있는 것이고, `unknown_icons`는 표시 이름을 맞춰 고친다 |
+| `dup_in_unit`이 비어 있지 않다 | 그 단위는 받는 동안 순서가 바뀌어 빠진 곡이 있을 수 있다. 넣지 말고 멈춘다. 그 단위 폴더를 지우고 다시 받을지 정한다 |
+
+`units`는 전부 받았다면 30이어야 한다.
+
+`date_only`는 구멍이 아닐 수도 있다. 등록일 파일에는 모든 나라의 곡이 있는데 검색 필터는 KOR·ENG·JPN뿐이다. 그래서 다른 나라 곡도 `date_only`에 잡히고, 그런 곡은 `country`가 NULL로 들어간다.

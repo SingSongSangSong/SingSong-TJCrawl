@@ -124,3 +124,19 @@ def test_dropped_counts_songs_not_rows(tmp_path):
     write(root, "KOR", "3", [21])
     _, summary = crawl.build_load(root, dates_file(tmp_path, [item(20, "2024-01-01", "​")]))
     assert summary["dropped"] == 1
+
+
+def test_units_and_clean_run_has_no_duplicates(sample):
+    _, summary = crawl.build_load(*sample)
+    assert summary["units"] == 3 and summary["dup_in_unit"] == {}
+
+
+def test_dup_in_unit_counts_repeats_within_one_unit(tmp_path):
+    root = tmp_path / "pages"
+    for page in ("0001", "0002"):
+        path = root / "KOR" / "1" / f"{page}.html"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(search_html([10, 11] if page == "0001" else [11, 12]), encoding="utf-8")
+    write(root, "ENG", "1", [11])  # 다른 단위에 같은 번호가 나오는 것은 중복이 아니다
+    _, summary = crawl.build_load(root, dates_file(tmp_path, [item(1, "2024-01-01")]))
+    assert summary["units"] == 2 and summary["dup_in_unit"] == {"KOR/1": 1}

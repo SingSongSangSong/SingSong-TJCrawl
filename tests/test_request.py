@@ -67,3 +67,11 @@ def test_other_4xx_fails_without_retry():
     with pytest.raises(crawl.CrawlError):
         tj.request("GET", "u")
     assert len(s.calls) == 1
+
+
+def test_redirect_fails_without_following():
+    tj, s, _ = make(Resp(302), Resp(200))
+    with pytest.raises(crawl.CrawlError):
+        tj.request("GET", "u")
+    assert len(s.calls) == 1
+    assert s.calls[0][2]["allow_redirects"] is False

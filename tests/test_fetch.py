@@ -73,3 +73,18 @@ def test_fetch_leaves_no_partial_file(tmp_path):
 def test_main_rejects_unknown_nation():
     with pytest.raises(SystemExit):
         crawl.main(["backfill-fetch", "--nation", "CHN", "--digit", "1"])
+
+
+def test_fetch_sends_nothing_after_mid_unit_failure(tmp_path):
+    class Failing(FakeTJ):
+        def request(self, method, url, *, params=None, data=None):
+            if params["pageNo"] == "2":
+                self.calls.append((method, url, params))
+                raise crawl.Blocked("HTTP 429")
+            return super().request(method, url, params=params, data=data)
+
+    tj = Failing(three_pages())
+    with pytest.raises(crawl.Blocked):
+        crawl.fetch_unit(tj, "KOR", "1", tmp_path)
+    assert len(tj.calls) == 2
+    assert names(tmp_path) == ["0001.html"]

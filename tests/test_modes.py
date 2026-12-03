@@ -87,3 +87,10 @@ def test_chart_unusable_response_fails_and_keeps_scores(conn, item):
     with pytest.raises(crawl.CrawlError):
         crawl.run_chart(conn, FakeTJ(chart_body(item)), date(2026, 12, 10))
     assert [round(s, 2) for (s,) in rows(conn, "tj_score")] == [0.01, 0.17, 1.0]
+
+
+def test_new_fails_when_every_item_is_dropped(conn):
+    body = '{"resultCode":"99","resultData":{"items":[{"pro":5,"indexTitle":"\\u200b","indexSong":"b","icongubun":"","publishdate":"2026-12-01"}]}}'
+    with pytest.raises(crawl.CrawlError):
+        crawl.run_new(conn, FakeTJ(body), date(2026, 12, 3))
+    assert rows(conn, "song_number") == []
