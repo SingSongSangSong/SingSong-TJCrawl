@@ -60,3 +60,18 @@ def test_pick_first_match_within_top5():
     assert crawl.pick("가시", "없는가수", rows) is None
     six = [R(str(i), "x", "y", None) for i in range(5)] + [R("6", "가시", "버즈", None)]
     assert crawl.pick("가시", "버즈", six) is None
+
+def test_melon_query_normalizes_fullwidth_parens():
+    assert crawl.melon_query("가시（MR）", "버즈") == "가시 버즈"
+
+def test_same_song_empty_artist_keys_do_not_match():
+    assert crawl.same_song("가시", "???", "가시", "!!!") is False
+
+def test_parse_search_empty_artist_or_no_rows_fails():
+    html = read("melon_search.html")
+    first_artist = crawl.BeautifulSoup(html, "html.parser").select_one("div#artistName > a.fc_mgray").get_text(strip=True)
+    assert first_artist in html
+    with pytest.raises(crawl.CrawlError):
+        crawl.parse_melon_search(html.replace(f">{first_artist}</a>", "></a>", 1))
+    with pytest.raises(crawl.CrawlError):
+        crawl.parse_melon_search('<form id="frm_defaultList"><table><tbody></tbody></table></form>')

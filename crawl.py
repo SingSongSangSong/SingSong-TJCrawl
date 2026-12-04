@@ -189,7 +189,8 @@ def melon_key(text: str) -> str:
 def melon_query(title: str, artist: str) -> str | None:
     if not melon_key(title):
         return None
-    return " ".join(f"{_strip_paren(title)} {_strip_paren(artist)}".split())
+    nfkc = lambda t: _strip_paren(unicodedata.normalize("NFKC", t))
+    return " ".join(f"{nfkc(title)} {nfkc(artist)}".split())
 
 
 def same_song(title: str, artist: str, m_title: str, m_artist: str) -> bool:
@@ -197,7 +198,7 @@ def same_song(title: str, artist: str, m_title: str, m_artist: str) -> bool:
     if not tk or tk != melon_key(m_title):
         return False
     a, b = melon_key(artist), melon_key(m_artist)
-    return a == b or (len(a) >= 2 and len(b) >= 2 and (a in b or b in a))
+    return bool(a) and (a == b or (len(a) >= 2 and len(b) >= 2 and (a in b or b in a)))
 
 
 class MelonRow(NamedTuple):
@@ -215,13 +216,16 @@ def parse_melon_search(html: str) -> list[MelonRow]:
         if soup.select_one("div.section_no_data"):
             return []
         raise CrawlError(f"멜론 검색 쪽이 아니다: 차단·점검이거나 모양이 바뀌었다 ({soup.get_text(' ', strip=True)[:80]})")
+    trs = form.select("tbody tr")
+    if not trs:
+        raise CrawlError("멜론 검색 쪽에 곡 줄이 하나도 없다: 모양이 바뀌었다")
     rows = []
-    for tr in form.select("tbody tr"):
+    for tr in trs:
         box = tr.select_one("input.input_check")
         title = tr.select_one("a.fc_gray")
         artists = [a.get_text(strip=True) for a in tr.select("div#artistName > a.fc_mgray")]
         song_id = box.get("value", "") if box else ""
-        if not (song_id.isdecimal() and title and title.get("title") and artists):
+        if not (song_id.isdecimal() and title and title.get("title") and artists and all(artists)):
             raise CrawlError(f"멜론 곡 줄에서 번호·제목·가수를 못 찾았다: {str(tr)[:200]}")
         m = re.search(r"goAlbumDetail\('(\d+)'\)", str(tr))
         rows.append(MelonRow(song_id, title["title"], ", ".join(artists), m.group(1) if m else None))
