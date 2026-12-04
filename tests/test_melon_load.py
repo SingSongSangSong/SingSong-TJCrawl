@@ -15,8 +15,9 @@ def result(path, *rows):
     path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
 
 
-def found(key, song_id="732519", image="U"):
-    return {"key": key, "found": True, "melon_song_id": song_id, "album_id": "1", "image": image}
+def found(key, song_id="732519", image="U", rows="same"):
+    rows = [[song_id, "가시", "버즈", "1"]] if rows == "same" else rows
+    return {"key": key, "found": True, "melon_song_id": song_id, "album_id": "1", "image": image, "rows": rows}
 
 
 def state(conn):
@@ -80,10 +81,31 @@ def test_empty_results_fail(conn, tmp_path):
         crawl.run_melon_load(conn, tmp_path / "none.jsonl", False)
 
 
-@pytest.mark.parametrize("image, album, want", [("U", "old.jpg", "old.jpg"), (None, "old.jpg", "old.jpg"), ("U", "", "U")])
+@pytest.mark.parametrize("image, album, want", [("U", "old.jpg", "old.jpg"), (None, "old.jpg", "old.jpg"), ("U", "", "U"),
+                                                (None, "", "")])
 def test_never_overwrites_existing_album(conn, tmp_path, image, album, want):
     add(conn, 1, "가시", "버즈", album=album)
     out = tmp_path / "r.jsonl"
     result(out, found("가시\t버즈", image=image))
     crawl.run_melon_load(conn, out, False)
     assert state(conn)[1] == ("732519", want)
+
+
+@pytest.mark.parametrize("rows", [[["732519", "가시", "다른가수", "1"]], [["999", "가시", "버즈", "1"]], [], None])
+def test_found_line_rechecked_with_current_rules(conn, tmp_path, rows):
+    add(conn, 1, "가시", "버즈")
+    out = tmp_path / "r.jsonl"
+    line = found("가시\t버즈")
+    if rows is None:
+        del line["rows"]
+    else:
+        line["rows"] = rows
+    result(out, line)
+    s = crawl.run_melon_load(conn, out, False)
+    assert (s["rejected"], s["to_fill"], s["updated"]) == (1, 0, 0)
+    assert state(conn)[1] == (None, None)
+
+
+def test_normal_found_line_has_no_rejects(conn, tmp_path):
+    out = seed(conn, tmp_path)
+    assert crawl.run_melon_load(conn, out, True)["rejected"] == 0

@@ -529,7 +529,7 @@ def run_melon_load(conn, results: Path, dry_run: bool) -> dict:
                          "where melon_song_id is null and deleted_at is null").fetchall()
     stat = {"result_keys": len(done), "result_found": sum(1 for r in done.values() if r.get("found")),
             "songs_empty": 0, "to_fill": 0, "to_fill_by_country": Counter(), "no_image": 0,
-            "not_found": 0, "not_searched": 0}
+            "not_found": 0, "not_searched": 0, "rejected": 0}
     rows = []
     for song_id, title, artist, country in songs:
         tk, ak = melon_key(title), melon_key(artist)
@@ -539,6 +539,9 @@ def run_melon_load(conn, results: Path, dry_run: bool) -> dict:
             stat["not_searched"] += 1
         elif not r.get("found"):
             stat["not_found"] += 1
+        elif not ((hit := pick(title, artist, [MelonRow(*x) for x in r.get("rows") or []]))
+                  and hit.song_id == str(r["melon_song_id"])):  # 지금 규칙으로 다시 확인: 규칙이 바뀌면 받아 둔 결과에도 적용된다
+            stat["rejected"] += 1
         else:
             stat["to_fill"] += 1
             stat["to_fill_by_country"][country] += 1
@@ -549,7 +552,7 @@ def run_melon_load(conn, results: Path, dry_run: bool) -> dict:
         stat["updated"] = 0
         for i in range(0, len(rows), 1000):
             with conn.cursor() as cur:
-                cur.executemany("UPDATE song_info SET album = COALESCE(NULLIF(album, ''), %s), melon_song_id = %s "
+                cur.executemany("UPDATE song_info SET album = COALESCE(NULLIF(album, ''), %s, album), melon_song_id = %s "
                                 "WHERE song_info_id = %s AND melon_song_id IS NULL", rows[i:i + 1000])
                 stat["updated"] += cur.rowcount
             conn.commit()
