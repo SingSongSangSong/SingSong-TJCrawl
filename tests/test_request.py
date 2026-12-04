@@ -75,3 +75,14 @@ def test_redirect_fails_without_following():
         tj.request("GET", "u")
     assert len(s.calls) == 1
     assert s.calls[0][2]["allow_redirects"] is False
+
+
+def test_custom_pause_retry_and_redirects():
+    sleeps, s = [], Session(Resp(503), Resp(200, "ok"), Resp(500), Resp(500))
+    http = crawl.TJ(session=s, sleep=sleeps.append, pause=1, retry_waits=(30,), follow_redirects=True)
+    assert http.request("GET", "u") == "ok"
+    assert sleeps == [30, 1]
+    assert s.calls[0][2]["allow_redirects"] is True
+    with pytest.raises(crawl.CrawlError):
+        http.request("GET", "u")
+    assert len(s.calls) == 4

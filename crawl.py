@@ -144,34 +144,37 @@ RETRY_WAITS = (10, 30)
 
 
 class TJ:
-    """TJ에 보내는 유일한 통로: 응답마다 2초 쉬고, 오류는 두 번만 다시 보낸다."""
+    """외부 사이트에 보내는 유일한 통로: 기본은 TJ용(응답마다 2초, 오류는 10·30초 뒤 두 번만 다시)이고,
+    멜론은 TJ(pause=1, retry_waits=(30,), follow_redirects=True)로 쓴다."""
 
-    def __init__(self, session=None, sleep=time.sleep):
+    def __init__(self, session=None, sleep=time.sleep, *, pause=2, retry_waits=RETRY_WAITS,
+                 follow_redirects=False):
         self.session = session or requests.Session()
         self.sleep = sleep
+        self.pause, self.retry_waits, self.follow_redirects = pause, retry_waits, follow_redirects
 
     def request(self, method: str, url: str, *, params: dict | None = None,
                 data: dict | None = None) -> str:
-        for attempt in range(len(RETRY_WAITS) + 1):
+        for attempt in range(len(self.retry_waits) + 1):
             try:
                 r = self.session.request(
                     method, url, params=params, data=data, timeout=TIMEOUT,
-                    allow_redirects=False, headers={"User-Agent": USER_AGENT})
+                    allow_redirects=self.follow_redirects, headers={"User-Agent": USER_AGENT})
                 status = r.status_code
             except requests.RequestException as e:
                 status, err = None, repr(e)
             else:
                 err = f"HTTP {status}"
                 if 200 <= status < 300:
-                    self.sleep(2)
+                    self.sleep(self.pause)
                     return r.text
                 if status in (403, 429):
                     raise Blocked(f"{err} {url}")
                 if status < 500:
                     raise CrawlError(f"{err} {url}")
-            if attempt == len(RETRY_WAITS):
+            if attempt == len(self.retry_waits):
                 raise CrawlError(f"{err} {url}")
-            self.sleep(RETRY_WAITS[attempt])
+            self.sleep(self.retry_waits[attempt])
 
 
 def _strip_paren(text: str) -> str:
@@ -402,6 +405,88 @@ def run_load(conn, root: Path, dates: Path, dry_run: bool) -> dict:
     return summary
 
 
+MELON_SEARCH_URL = "https://www.melon.com/search/song/index.htm"
+MELON_DETAIL_URL = "https://www.melon.com/song/detail.htm"
+MELON_COUNTRY_ORDER = "case country when 'KOR' then 0 when 'ENG' then 1 when 'JPN' then 2 else 3 end"
+
+
+def melon_targets(conn) -> list[tuple[int, str, str]]:
+    return conn.execute(
+        "select song_info_id, song_name, artist_name from song_info "
+        f"where melon_song_id is null and deleted_at is null order by {MELON_COUNTRY_ORDER}, "
+        "song_number, song_info_id").fetchall()
+
+
+def read_results(path: Path) -> dict[str, dict]:
+    """결과 파일 → {키: 마지막 줄}. 마지막 줄이 깨졌으면(쓰다 끊김) 버리고, 가운데 줄이 깨졌으면 CrawlError."""
+    if not path.exists():
+        return {}
+    texts = path.read_text(encoding="utf-8").splitlines()
+    out = {}
+    for i, text in enumerate(texts):
+        try:
+            row = json.loads(text)
+            out[row["key"]] = row
+        except (ValueError, KeyError, TypeError):
+            if i < len(texts) - 1:
+                raise CrawlError(f"{path} {i + 1}번째 줄을 읽을 수 없다")
+    return out
+
+
+def run_melon_fetch(http, targets, out: Path, limit: int | None = None) -> dict:
+    groups: dict[str, tuple[str, str, str]] = {}  # 키 → (검색어, 제목, 가수)
+    stat = dict.fromkeys(("groups", "searched", "found", "not_found", "rematched", "details", "skipped_empty"), 0)
+    for _, title, artist in targets:
+        q = melon_query(title, artist)
+        if q is None:
+            stat["skipped_empty"] += 1
+        else:
+            groups.setdefault(f"{melon_key(title)}\t{melon_key(artist)}", (q, title, artist))
+    stat["groups"] = len(groups)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if out.exists():  # 쓰다 끊긴 마지막 줄은 지워서, 이어 쓴 줄이 거기에 붙지 않게 한다
+        data = out.read_bytes()
+        if data and not data.endswith(b"\n"):
+            out.write_bytes(data[:data.rfind(b"\n") + 1])
+    done = read_results(out)
+    images = {r["album_id"]: r["image"] for r in done.values() if r.get("image") and r.get("album_id")}
+    with out.open("a", encoding="utf-8") as f:
+        for n, (key, (q, title, artist)) in enumerate(groups.items(), 1):
+            old = done.get(key)
+            if old is None:
+                if limit is not None and stat["searched"] >= limit:
+                    break
+                rows = parse_melon_search(http.request("GET", MELON_SEARCH_URL, params={"q": q}))[:5]
+                stat["searched"] += 1
+            elif old.get("found") is False and old.get("rows"):
+                rows = [MelonRow(*r) for r in old["rows"]]
+            else:
+                continue
+            hit = pick(title, artist, rows)
+            if old is not None:
+                if hit is None:
+                    continue
+                stat["rematched"] += 1
+            line = {"key": key, "q": q, "found": hit is not None, "melon_song_id": None, "album_id": None,
+                    "image": None, "melon_title": None, "melon_artist": None, "rows": [list(r) for r in rows]}
+            if hit:
+                image = images.get(hit.album_id) if hit.album_id else None
+                if image is None:
+                    image = parse_melon_detail(http.request("GET", MELON_DETAIL_URL, params={"songId": hit.song_id}))
+                    stat["details"] += 1
+                    if image and hit.album_id:
+                        images[hit.album_id] = image
+                line.update(melon_song_id=hit.song_id, album_id=hit.album_id, image=image,
+                            melon_title=hit.title, melon_artist=hit.artist)
+            stat["found" if hit else "not_found"] += 1
+            f.write(json.dumps(line, ensure_ascii=False) + "\n")
+            f.flush()
+            if n % 100 == 0:
+                print(f"{n}/{len(groups)}묶음 확인, 검색 {stat['searched']}회")
+    print(", ".join(f"{k} {v}" for k, v in stat.items()))
+    return stat
+
+
 NEW_URL = "https://www.tjmedia.com/legacy/api/newSongOfMonth"
 CHART_URL = "https://www.tjmedia.com/legacy/api/topAndHot100"
 
@@ -456,12 +541,19 @@ def main(argv: list[str] | None = None) -> int:
     l.add_argument("--dry-run", action="store_true")
     l.add_argument("--pages", type=Path, default=Path("data/pages"))
     l.add_argument("--dates", type=Path, default=Path("data/audit-2026-12-03/newsong_201001.body"))
+    m = sub.add_parser("melon-fetch", help="멜론에서 앨범 표지 주소를 찾아 파일에 쌓는다(이어 받기)")
+    m.add_argument("--out", type=Path, default=Path("data/melon/results.jsonl"))
+    m.add_argument("--limit", type=int)
     sub.add_parser("new", help="지난달 신곡을 넣는다")
     sub.add_parser("chart", help="주간 TOP100을 tj_score에 반영한다")
     args = ap.parse_args(argv)
     try:
         if args.mode == "backfill-fetch":
             print(f"요청 {fetch_unit(TJ(), args.nation, args.digit, args.pages)}회")
+        elif args.mode == "melon-fetch":
+            with connect() as conn:  # 이틀 걸리는 받기 동안 연결을 잡고 있지 않도록 읽고 바로 닫는다
+                targets = melon_targets(conn)
+            run_melon_fetch(TJ(pause=1, retry_waits=(30,), follow_redirects=True), targets, args.out, args.limit)
         elif args.mode in ("new", "chart"):
             with connect() as conn:  # DB 설정 오류가 TJ 요청보다 먼저 드러나도록 먼저 연결
                 run = run_new if args.mode == "new" else run_chart
