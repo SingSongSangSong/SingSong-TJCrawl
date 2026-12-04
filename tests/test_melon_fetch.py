@@ -132,3 +132,45 @@ def test_line_separator_char_in_title_does_not_break_resume(tmp_path):
     http = Fake()
     crawl.run_melon_fetch(http, [(1, "다", "라")], out)  # 이어 쓰기도 같은 파일에서 성공
     assert len(crawl.read_results(out)) == 3
+
+
+def test_failing_group_is_named(tmp_path, capsys):
+    class Boom(Fake):
+        def request(self, method, url, params=None, **kw):
+            if len(self.calls) == 1:
+                raise crawl.Blocked("HTTP 406")
+            return super().request(method, url, params=params, **kw)
+
+    out = tmp_path / "r.jsonl"
+    with pytest.raises(crawl.Blocked):
+        crawl.run_melon_fetch(Boom(), [(1, "가", "x"), (2, "나", "x")], out)
+    assert "멈춘 묶음: '나\\tx' q='나 x'" in capsys.readouterr().out
+    assert len(lines(out)) == 1
+
+
+def test_thirty_empty_searches_in_a_row_stop(tmp_path):
+    out = tmp_path / "r.jsonl"
+    http = Fake()
+    targets = [(n, f"곡{n}", "x") for n in range(40)]
+    with pytest.raises(crawl.CrawlError, match="30번"):
+        crawl.run_melon_fetch(http, targets, out)
+    assert crawl.MELON_EMPTY_LIMIT == 30
+    assert http.count(crawl.MELON_SEARCH_URL) == 30 and len(lines(out)) == 30
+
+
+def test_a_search_with_rows_resets_the_empty_count(tmp_path):
+    out = tmp_path / "r.jsonl"
+    names = [f"곡{n}" for n in range(60)]
+    http = Fake(searches={"곡29 x": "search"})
+    s = crawl.run_melon_fetch(http, [(i, n, "x") for i, n in enumerate(names)], out, limit=59)
+    assert s["searched"] == 59  # 29번 빈 쪽, 결과 있는 쪽 1번, 다시 29번 빈 쪽: 30번 연속이 없다
+
+
+def test_rematch_does_not_touch_the_empty_count(tmp_path):
+    out = tmp_path / "r.jsonl"
+    stale = [{"key": f"곡{n}\tx", "found": False, "rows": [["1", "아무", "누구", None]]} for n in range(10)]
+    out.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in stale), encoding="utf-8")
+    http = Fake()
+    targets = [(n, f"곡{n}", "x") for n in range(10)] + [(n, f"새{n}", "x") for n in range(29)]
+    s = crawl.run_melon_fetch(http, targets, out)
+    assert s["searched"] == 29 and s["rematched"] == 0

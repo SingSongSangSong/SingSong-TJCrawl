@@ -41,7 +41,7 @@ def test_sends_browser_ua_and_timeouts():
     assert kw["data"] == {"k": "v"}
 
 
-@pytest.mark.parametrize("status", [403, 429])
+@pytest.mark.parametrize("status", [403, 406, 429])
 def test_blocked_stops_without_retry(status):
     tj, s, _ = make(Resp(status), Resp(200))
     with pytest.raises(crawl.Blocked):

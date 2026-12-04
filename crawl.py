@@ -168,7 +168,7 @@ class TJ:
                 if 200 <= status < 300:
                     self.sleep(self.pause)
                     return r.text
-                if status in (403, 429):
+                if status in (403, 406, 429):
                     raise Blocked(f"{err} {url}")
                 if status < 500:
                     raise CrawlError(f"{err} {url}")
@@ -437,6 +437,7 @@ def run_load(conn, root: Path, dates: Path, dry_run: bool) -> dict:
 
 MELON_SEARCH_URL = "https://www.melon.com/search/song/index.htm"
 MELON_DETAIL_URL = "https://www.melon.com/song/detail.htm"
+MELON_EMPTY_LIMIT = 30  # 결과 없음이 이만큼 이어지면 차단이거나 쪽 모양이 바뀐 것으로 보고 멈춘다
 MELON_COUNTRY_ORDER = "case country when 'KOR' then 0 when 'ENG' then 1 when 'JPN' then 2 else 3 end"
 
 
@@ -483,39 +484,47 @@ def run_melon_fetch(http, targets, out: Path, limit: int | None = None) -> dict:
             out.write_bytes(data[:data.rfind(b"\n") + 1])
     done = read_results(out)
     images = {r["album_id"]: r["image"] for r in done.values() if r.get("image") and r.get("album_id")}
+    empty = 0  # 이어서 결과 없음이던 실제 검색 수 (다시 맞춰 보기는 세지 않는다)
     with out.open("a", encoding="utf-8", newline="\n") as f:
         for n, (key, (q, title, artist)) in enumerate(groups.items(), 1):
-            old = done.get(key)
-            if old is None:
-                if limit is not None and stat["searched"] >= limit:
-                    break
-                rows = parse_melon_search(http.request("GET", MELON_SEARCH_URL, params={"q": q}))[:5]
-                stat["searched"] += 1
-            elif old.get("found") is False and old.get("rows"):
-                rows = [MelonRow(*r) for r in old["rows"]]
-            else:
-                continue
-            hit = pick(title, artist, rows)
-            if old is not None:
-                if hit is None:
+            try:
+                old = done.get(key)
+                if old is None:
+                    if limit is not None and stat["searched"] >= limit:
+                        break
+                    rows = parse_melon_search(http.request("GET", MELON_SEARCH_URL, params={"q": q}))[:5]
+                    stat["searched"] += 1
+                    empty = 0 if rows else empty + 1
+                elif old.get("found") is False and old.get("rows"):
+                    rows = [MelonRow(*r) for r in old["rows"]]
+                else:
                     continue
-                stat["rematched"] += 1
-            line = {"key": key, "q": q, "found": hit is not None, "melon_song_id": None, "album_id": None,
-                    "image": None, "melon_title": None, "melon_artist": None, "rows": [list(r) for r in rows]}
-            if hit:
-                image = images.get(hit.album_id) if hit.album_id else None
-                if image is None:
-                    image = parse_melon_detail(http.request("GET", MELON_DETAIL_URL, params={"songId": hit.song_id}))
-                    stat["details"] += 1
-                    if image and hit.album_id:
-                        images[hit.album_id] = image
-                line.update(melon_song_id=hit.song_id, album_id=hit.album_id, image=image,
-                            melon_title=hit.title, melon_artist=hit.artist)
-            stat["found" if hit else "not_found"] += 1
-            f.write(json.dumps(line, ensure_ascii=False) + "\n")
-            f.flush()
-            if n % 100 == 0:
-                print(f"{n}/{len(groups)}묶음 확인, 검색 {stat['searched']}회")
+                hit = pick(title, artist, rows)
+                if old is not None:
+                    if hit is None:
+                        continue
+                    stat["rematched"] += 1
+                line = {"key": key, "q": q, "found": hit is not None, "melon_song_id": None, "album_id": None,
+                        "image": None, "melon_title": None, "melon_artist": None, "rows": [list(r) for r in rows]}
+                if hit:
+                    image = images.get(hit.album_id) if hit.album_id else None
+                    if image is None:
+                        image = parse_melon_detail(http.request("GET", MELON_DETAIL_URL, params={"songId": hit.song_id}))
+                        stat["details"] += 1
+                        if image and hit.album_id:
+                            images[hit.album_id] = image
+                    line.update(melon_song_id=hit.song_id, album_id=hit.album_id, image=image,
+                                melon_title=hit.title, melon_artist=hit.artist)
+                stat["found" if hit else "not_found"] += 1
+                f.write(json.dumps(line, ensure_ascii=False) + "\n")
+                f.flush()
+                if empty >= MELON_EMPTY_LIMIT:
+                    raise CrawlError(f"검색 결과 없음이 {MELON_EMPTY_LIMIT}번 이어졌다: 차단이거나 쪽 모양이 바뀌었을 수 있다")
+                if n % 100 == 0:
+                    print(f"{n}/{len(groups)}묶음 확인, 검색 {stat['searched']}회")
+            except CrawlError:
+                print(f"멈춘 묶음: {key!r} q={q!r}")
+                raise
     print(", ".join(f"{k} {v}" for k, v in stat.items()))
     return stat
 
