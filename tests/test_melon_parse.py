@@ -34,8 +34,8 @@ def test_parse_search():
     rows = crawl.parse_melon_search(read("melon_search.html"))
     assert rows == [crawl.MelonRow("732519", "가시", "버즈", "300646"),
                     crawl.MelonRow("111", "가시", "다른가수, 둘째", "222"),
-                    crawl.MelonRow("4105569", "가로수\xa0그늘\xa0아래\xa0서면",  # 실제 응답의 제목은 NBSP로 이어져 있다
-                                    "문명진", "2184016")]
+                    crawl.MelonRow("4105569", "가로수 그늘 아래 서면", "문명진", "2184016"),  # 실제 제목은 NBSP로 이어져 있다
+                    crawl.MelonRow("1981442", "(MR 반주곡) 목로주점 (이연실)", "Various Artists", "101422")]  # 가수가 링크 없는 글
 
 def test_parse_search_empty_and_unknown():
     assert crawl.parse_melon_search(read("melon_empty.html")) == []
@@ -70,16 +70,22 @@ def test_melon_query_normalizes_fullwidth_parens():
 def test_same_song_empty_artist_keys_do_not_match():
     assert crawl.same_song("가시", "???", "가시", "!!!") is False
 
-def test_parse_search_empty_artist_or_no_rows_fails():
-    html = read("melon_search.html")
-    first_artist = crawl.BeautifulSoup(html, "html.parser").select_one("div#artistName > a.fc_mgray").get_text(strip=True)
-    assert first_artist in html
-    with pytest.raises(crawl.CrawlError):
-        crawl.parse_melon_search(html.replace(f">{first_artist}</a>", "></a>", 1))
-    with pytest.raises(crawl.CrawlError):
-        crawl.parse_melon_search('<form id="frm_defaultList"><table><tbody></tbody></table></form>')
+def _page(*trs):
+    return '<form id="frm_defaultList"><table><tbody>' + "".join(trs) + "</tbody></table></form>"
 
-def test_parse_search_row_without_title_raises():
-    html = re.sub(r"<span title=[^>]*>", "<span>", read("melon_search.html"))
+def _trs():
+    return [str(tr) for tr in crawl.BeautifulSoup(read("melon_search.html"), "html.parser").select("tbody tr")]
+
+def test_parse_search_skips_unreadable_rows():
+    good, bad_id, bad_title = _trs()[0], _trs()[1], _trs()[1]
+    bad_id = bad_id.replace('value="111"', 'value="x"')
+    bad_title = bad_title.replace('title="가시">가시', ">가시")
+    rows = crawl.parse_melon_search(_page(bad_id, good, bad_title))
+    assert [r.song_id for r in rows] == ["732519"]
+
+def test_parse_search_fails_when_no_row_readable_or_no_rows():
+    bad = _trs()[1].replace('title="가시">가시', ">가시")
     with pytest.raises(crawl.CrawlError):
-        crawl.parse_melon_search(html)
+        crawl.parse_melon_search(_page(bad))
+    with pytest.raises(crawl.CrawlError):
+        crawl.parse_melon_search(_page())

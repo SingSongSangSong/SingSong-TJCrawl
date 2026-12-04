@@ -211,6 +211,10 @@ class MelonRow(NamedTuple):
     album_id: str | None
 
 
+def _squash(text: str) -> str:
+    return " ".join(text.split())  # NBSP 포함 공백을 하나로
+
+
 def parse_melon_search(html: str) -> list[MelonRow]:
     """멜론 곡 검색 쪽 → 위에서부터 곡 줄. 결과 없음은 [], 다른 쪽이면 CrawlError."""
     soup = BeautifulSoup(html, "html.parser")
@@ -228,12 +232,19 @@ def parse_melon_search(html: str) -> list[MelonRow]:
         cell = tr.select_one("td.t_left")  # 제목 칸: 가수·앨범 칸은 뒤따르는 td
         title = cell and (cell.select_one("a.fc_gray[title]")
                           or cell.select_one("div.ellipsis > span[title]"))  # 서비스 종료 줄(no_result)은 a가 없다
-        artists = [a.get_text(strip=True) for a in tr.select("div#artistName > a.fc_mgray")]
+        names = [a.get_text() for a in tr.select("div#artistName > a.fc_mgray")]
+        if not any(n.strip() for n in names):  # 링크 없이 글만 있는 가수 칸 (숨은 span은 빼고 바로 아래 글만)
+            box_a = tr.select_one("div#artistName")
+            names = box_a.find_all(string=True, recursive=False) if box_a else []
+        artist = ", ".join(n for n in map(_squash, names) if n)
         song_id = box.get("value", "") if box else ""
-        if not (song_id.isdecimal() and title and title["title"] and artists and all(artists)):
-            raise CrawlError(f"멜론 곡 줄에서 번호·제목·가수를 못 찾았다: {str(tr)[:200]}")
+        name = _squash(title["title"]) if title else ""
+        if not (song_id.isdecimal() and name and artist):
+            continue  # 한 줄이 이상해도 쪽 전체를 멈추지 않는다
         m = re.search(r"goAlbumDetail\('(\d+)'\)", str(tr))
-        rows.append(MelonRow(song_id, title["title"], ", ".join(artists), m.group(1) if m else None))
+        rows.append(MelonRow(song_id, name, artist, m.group(1) if m else None))
+    if not rows:
+        raise CrawlError(f"멜론 검색 쪽에서 읽을 수 있는 곡 줄이 하나도 없다: {str(trs[0])[:200]}")
     return rows
 
 
