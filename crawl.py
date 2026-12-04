@@ -5,6 +5,7 @@ import os
 import re
 import sys
 import time
+import unicodedata
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
@@ -171,6 +172,75 @@ class TJ:
             if attempt == len(RETRY_WAITS):
                 raise CrawlError(f"{err} {url}")
             self.sleep(RETRY_WAITS[attempt])
+
+
+def _strip_paren(text: str) -> str:
+    while (out := re.sub(r"\([^()]*\)", "", text)) != text:  # 겹친 괄호는 바깥까지 벗겨질 때까지
+        text = out
+    return text
+
+
+def melon_key(text: str) -> str:
+    """멜론 비교용 키: 정규화·소문자·괄호 제거·글자와 숫자만."""
+    text = _strip_paren(unicodedata.normalize("NFKC", text).lower())
+    return "".join(c for c in text if c.isalnum())
+
+
+def melon_query(title: str, artist: str) -> str | None:
+    if not melon_key(title):
+        return None
+    return " ".join(f"{_strip_paren(title)} {_strip_paren(artist)}".split())
+
+
+def same_song(title: str, artist: str, m_title: str, m_artist: str) -> bool:
+    tk = melon_key(title)
+    if not tk or tk != melon_key(m_title):
+        return False
+    a, b = melon_key(artist), melon_key(m_artist)
+    return a == b or (len(a) >= 2 and len(b) >= 2 and (a in b or b in a))
+
+
+class MelonRow(NamedTuple):
+    song_id: str
+    title: str
+    artist: str  # 가수가 여럿이면 ", "로 이어 붙인다
+    album_id: str | None
+
+
+def parse_melon_search(html: str) -> list[MelonRow]:
+    """멜론 곡 검색 쪽 → 위에서부터 곡 줄. 결과 없음은 [], 다른 쪽이면 CrawlError."""
+    soup = BeautifulSoup(html, "html.parser")
+    form = soup.select_one("form#frm_defaultList")
+    if form is None:
+        if soup.select_one("div.section_no_data"):
+            return []
+        raise CrawlError(f"멜론 검색 쪽이 아니다: 차단·점검이거나 모양이 바뀌었다 ({soup.get_text(' ', strip=True)[:80]})")
+    rows = []
+    for tr in form.select("tbody tr"):
+        box = tr.select_one("input.input_check")
+        title = tr.select_one("a.fc_gray")
+        artists = [a.get_text(strip=True) for a in tr.select("div#artistName > a.fc_mgray")]
+        song_id = box.get("value", "") if box else ""
+        if not (song_id.isdecimal() and title and title.get("title") and artists):
+            raise CrawlError(f"멜론 곡 줄에서 번호·제목·가수를 못 찾았다: {str(tr)[:200]}")
+        m = re.search(r"goAlbumDetail\('(\d+)'\)", str(tr))
+        rows.append(MelonRow(song_id, title["title"], ", ".join(artists), m.group(1) if m else None))
+    return rows
+
+
+def parse_melon_detail(html: str) -> str | None:
+    """멜론 곡 쪽 → 앨범 표지 주소. 기본 그림이거나 모양이 다르면 None, 곡 쪽이 아니면 CrawlError."""
+    soup = BeautifulSoup(html, "html.parser")
+    if soup.select_one('meta[property="og:title"]') is None:
+        raise CrawlError(f"멜론 곡 쪽이 아니다: 차단·점검이거나 모양이 바뀌었다 ({soup.get_text(' ', strip=True)[:80]})")
+    img = soup.select_one('meta[property="og:image"]')
+    url = img.get("content", "") if img else ""
+    ok = url.startswith("https://cdnimg.melon.co.kr/") and "/album/images/" in url and len(url) <= 255
+    return url if ok else None
+
+
+def pick(title: str, artist: str, rows: list[MelonRow]) -> MelonRow | None:
+    return next((r for r in rows[:5] if same_song(title, artist, r.title, r.artist)), None)
 
 
 # ── DB ────────────────────────────────────────────────────

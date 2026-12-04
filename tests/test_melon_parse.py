@@ -1,0 +1,62 @@
+from pathlib import Path
+import pytest
+import crawl
+
+FIX = Path(__file__).parent / "fixtures"
+read = lambda name: (FIX / name).read_text(encoding="utf-8")
+
+@pytest.mark.parametrize("text,key", [
+    ("가시", "가시"), ("Love Story (Feat. A)", "lovestory"), ("사랑 ((a)b) 했다", "사랑했다"),
+    ("ＡＢＣ　（라이브）", "abc"), ("I'm OK!", "imok"), ("(전부 괄호)", ""), ("", ""),
+])
+def test_melon_key(text, key):
+    assert crawl.melon_key(text) == key
+
+def test_melon_query():
+    assert crawl.melon_query("가시 ('드라마' OST)", "버즈 (Buzz)") == "가시 버즈"
+    assert crawl.melon_query("(괄호뿐)", "가수") is None
+
+@pytest.mark.parametrize("t,a,mt,ma,same", [
+    ("가시", "버즈", "가시", "버즈 (Buzz)", True),
+    ("가시(MR)", "버즈", "가시", "버즈", True),
+    ("사랑", "다비치,씨야", "사랑", "다비치, 씨야, 지연", True),   # 한쪽이 포함
+    ("가시", "버즈", "가시", "다른가수", False),
+    ("가시", "버즈", "가시나무", "버즈", False),
+    ("우산", "비", "우산", "비와이", False),                      # 한 글자는 같아야만
+    ("우산", "비", "우산", "비", True),
+    ("(MR)", "버즈", "", "버즈", False),                          # 빈 제목 키
+])
+def test_same_song(t, a, mt, ma, same):
+    assert crawl.same_song(t, a, mt, ma) is same
+
+def test_parse_search():
+    rows = crawl.parse_melon_search(read("melon_search.html"))
+    assert rows == [crawl.MelonRow("732519", "가시", "버즈", "300646"),
+                    crawl.MelonRow("111", "가시", "다른가수, 둘째", "222")]
+
+def test_parse_search_empty_and_unknown():
+    assert crawl.parse_melon_search(read("melon_empty.html")) == []
+    with pytest.raises(crawl.CrawlError):
+        crawl.parse_melon_search("<html><body>접근이 차단되었습니다</body></html>")
+    with pytest.raises(crawl.CrawlError):
+        crawl.parse_melon_search(read("maintenance.html"))
+
+def test_parse_detail():
+    assert crawl.parse_melon_detail(read("melon_song.html")) == (
+        "https://cdnimg.melon.co.kr/cm2/album/images/003/00/646/300646_20230306155609_500.jpg"
+        "?fd4a2cf833b8c2db3192613021e50adb")
+    og = '<meta property="og:title" content="a - b"/>'
+    assert crawl.parse_melon_detail(og) is None
+    assert crawl.parse_melon_detail(og + '<meta property="og:image" content="https://cdnimg.melon.co.kr/resource/image/web/default/noAlbum_500.jpg"/>') is None
+    long = "https://cdnimg.melon.co.kr/cm2/album/images/" + "a" * 250
+    assert crawl.parse_melon_detail(og + f'<meta property="og:image" content="{long}"/>') is None
+    with pytest.raises(crawl.CrawlError):
+        crawl.parse_melon_detail("<html>로그인</html>")
+
+def test_pick_first_match_within_top5():
+    R = crawl.MelonRow
+    rows = [R("1", "가시", "다른가수", None), R("2", "가시", "버즈", "9"), R("3", "가시", "버즈", "8")]
+    assert crawl.pick("가시", "버즈", rows).song_id == "2"
+    assert crawl.pick("가시", "없는가수", rows) is None
+    six = [R(str(i), "x", "y", None) for i in range(5)] + [R("6", "가시", "버즈", None)]
+    assert crawl.pick("가시", "버즈", six) is None
