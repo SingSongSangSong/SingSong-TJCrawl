@@ -84,10 +84,12 @@ TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:54329/postgres .venv/
 
 1. `python crawl.py melon-fetch --limit 200`으로 먼저 시험한다. `data/melon/results.jsonl`을 열어 찾은 곡과 그림이 맞는지 눈으로 본다.
 2. 문제가 없으면 `--limit` 없이 전체를 돌린다. 요청 사이 1초 이상이고, 이틀 남짓 걸린다.
-3. `python crawl.py melon-load --dry-run`으로 요약을 본다. `to_fill`(채울 곡), `no_image`(그림 없이 번호만 채워질 곡), `not_found`, `not_searched`를 확인한다.
+3. `python crawl.py melon-load --dry-run`으로 요약을 본다. `to_fill`(채울 곡), `no_image`(그림 없이 번호만 채워질 곡), `not_found`, `not_searched`, `rejected`(받아 둔 결과가 지금 맞춤 규칙으로는 맞지 않아 채우지 않을 곡)를 확인한다. 맞춤 규칙을 고쳐도 다시 받을 필요 없이 `melon-load`가 저장된 결과를 새 규칙으로 다시 확인한다.
 4. `python crawl.py melon-load`로 채운다. 1,000곡마다 커밋하고, 다시 돌려도 이미 채운 곡은 건드리지 않는다.
 
 - 이어 받기: 끊기면 같은 명령을 다시 돌린다. 결과 파일에 있는 곡은 다시 요청하지 않는다.
 - 못 찾은 곡을 다시 찾게 하려면 결과 파일에서 그 줄(`"found": false`)을 지우고 `melon-fetch`를 다시 돌린다.
-- 멜론이 403·429를 주면 프로그램이 바로 끝난다. 그날은 멈추고 다시 시도하지 않는다.
+- 멜론이 403·406·429를 주면 사이트가 우리를 거절하는 것이다. 프로그램이 바로 끝나며, 그날은 멈추고 같은 날 다시 시도하지 않고 우회도 하지 않는다.
+- 멈출 때 `멈춘 묶음: …`으로 어느 묶음에서 멈췄는지 찍는다. 검색이 실제로 결과 없음 30번(`MELON_EMPTY_LIMIT`)을 연달아 받아도 차단이거나 쪽 모양이 바뀐 것으로 보고 멈춘다.
+- 어떻게 해도 매번 실패하는 묶음은 결과 파일 끝에 `{"key": "<키>", "found": false, "rows": []}` 한 줄을 덧붙여 건너뛸 수 있다.
 - 필요한 환경변수는 위의 `DB_*`와 같다. 두 명령 모두 DB 연결이 필요하다(`melon-fetch`는 대상 곡을 읽기만 한다).
