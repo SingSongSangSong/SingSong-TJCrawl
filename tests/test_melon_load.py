@@ -39,11 +39,14 @@ def test_fills_only_empty_songs_and_groups(conn, tmp_path):
     assert state(conn) == {1: ("732519", "U"), 2: ("732519", "U"), 3: (None, None), 4: (None, None), 5: ("OLD", "old.jpg")}
 
 
-def test_dry_run_writes_nothing(conn, tmp_path):
+def test_dry_run_writes_nothing(conn, tmp_path, monkeypatch):
     out = seed(conn, tmp_path)
+    before = state(conn)
+    commits = []
+    monkeypatch.setattr(type(conn), "commit", lambda self: commits.append(1), raising=False)
     s = crawl.run_melon_load(conn, out, True)
     assert "updated" not in s and s["to_fill"] == 2
-    assert state(conn)[1] == (None, None)
+    assert state(conn) == before and not commits
 
 
 def test_second_run_updates_nothing(conn, tmp_path):
@@ -75,3 +78,12 @@ def test_batches_of_1000(conn, tmp_path, monkeypatch):
 def test_empty_results_fail(conn, tmp_path):
     with pytest.raises(crawl.CrawlError):
         crawl.run_melon_load(conn, tmp_path / "none.jsonl", False)
+
+
+@pytest.mark.parametrize("image, album, want", [("U", "old.jpg", "old.jpg"), (None, "old.jpg", "old.jpg"), ("U", "", "U")])
+def test_never_overwrites_existing_album(conn, tmp_path, image, album, want):
+    add(conn, 1, "가시", "버즈", album=album)
+    out = tmp_path / "r.jsonl"
+    result(out, found("가시\t버즈", image=image))
+    crawl.run_melon_load(conn, out, False)
+    assert state(conn)[1] == ("732519", want)

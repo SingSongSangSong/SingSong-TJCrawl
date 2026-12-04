@@ -521,8 +521,8 @@ def run_melon_load(conn, results: Path, dry_run: bool) -> dict:
         stat["updated"] = 0
         for i in range(0, len(rows), 1000):
             with conn.cursor() as cur:
-                cur.executemany("UPDATE song_info SET album=%s, melon_song_id=%s "
-                                "WHERE song_info_id=%s AND melon_song_id IS NULL", rows[i:i + 1000])
+                cur.executemany("UPDATE song_info SET album = COALESCE(NULLIF(album, ''), %s), melon_song_id = %s "
+                                "WHERE song_info_id = %s AND melon_song_id IS NULL", rows[i:i + 1000])
                 stat["updated"] += cur.rowcount
             conn.commit()
     print(", ".join(f"{k} {v}" for k, v in stat.items()))
