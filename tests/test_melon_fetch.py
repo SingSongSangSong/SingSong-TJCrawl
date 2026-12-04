@@ -121,3 +121,14 @@ def test_targets_order_and_filters(conn):
                 ("has", "a", 6, "KOR", "123", None), ("del", "a", 7, "KOR", None, "2026-01-01")]:
         conn.execute(q, row)
     assert [t[1] for t in crawl.melon_targets(conn)] == ["k3", "k5", "e", "j", "n"]
+
+
+def test_line_separator_char_in_title_does_not_break_resume(tmp_path):
+    out = tmp_path / "r.jsonl"
+    rows = [["1", "가 시 \x85", "버즈", None]]
+    mid = json.dumps({"key": "a\tb", "found": False, "rows": rows}, ensure_ascii=False)
+    out.write_text(mid + '\n{"key": "c\\td"}\n', encoding="utf-8", newline="\n")
+    assert set(crawl.read_results(out)) == {"a\tb", "c\td"}
+    http = Fake()
+    crawl.run_melon_fetch(http, [(1, "다", "라")], out)  # 이어 쓰기도 같은 파일에서 성공
+    assert len(crawl.read_results(out)) == 3

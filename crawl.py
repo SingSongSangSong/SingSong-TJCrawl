@@ -421,7 +421,10 @@ def read_results(path: Path) -> dict[str, dict]:
     """결과 파일 → {키: 마지막 줄}. 마지막 줄이 깨졌으면(쓰다 끊김) 버리고, 가운데 줄이 깨졌으면 CrawlError."""
     if not path.exists():
         return {}
-    texts = path.read_text(encoding="utf-8").splitlines()
+    with path.open(encoding="utf-8", newline="\n") as f:  # U+2028 같은 글자를 줄 끝으로 보지 않도록 "\n"으로만 나눈다
+        texts = f.read().split("\n")
+    if texts[-1] == "":
+        texts.pop()
     out = {}
     for i, text in enumerate(texts):
         try:
@@ -450,7 +453,7 @@ def run_melon_fetch(http, targets, out: Path, limit: int | None = None) -> dict:
             out.write_bytes(data[:data.rfind(b"\n") + 1])
     done = read_results(out)
     images = {r["album_id"]: r["image"] for r in done.values() if r.get("image") and r.get("album_id")}
-    with out.open("a", encoding="utf-8") as f:
+    with out.open("a", encoding="utf-8", newline="\n") as f:
         for n, (key, (q, title, artist)) in enumerate(groups.items(), 1):
             old = done.get(key)
             if old is None:
