@@ -196,11 +196,13 @@ def melon_query(title: str, artist: str) -> str | None:
     return " ".join(f"{nfkc(title)} {nfkc(artist)}".split())
 
 
-def _artist_names(artist: str) -> list[set[str]]:
-    """가수 글 → 이름마다 별칭 키 집합 (괄호 밖 글 + 괄호 안 글 각각). shortcut: 괄호 안 쉼표는 이름을 쪼갠다."""
+def _artist_names(artist: str, aliases: bool = False) -> list[set[str]]:
+    """가수 글 → 이름마다 키 집합. 이름은 괄호 밖의 쉼표·&로만 나눈다. aliases(멜론 쪽만)면 괄호 안 글도 별칭 키로 넣는다."""
     names = []
-    for name in re.split(r"[,&]", unicodedata.normalize("NFKC", artist)):
-        keys = {melon_key(_strip_paren(name))} | {melon_key(p) for p in re.findall(r"\(([^()]*)\)", name)}
+    for name in re.split(r"[,&](?![^()]*\))", unicodedata.normalize("NFKC", artist)):
+        keys = {melon_key(name)}
+        if aliases:
+            keys |= {melon_key(p) for p in re.findall(r"\(([^()]*)\)", name)}
         if keys - {""}:
             names.append(keys - {""})
     return names
@@ -210,13 +212,13 @@ def same_song(title: str, artist: str, m_title: str, m_artist: str) -> bool:
     tk = melon_key(title)
     if not tk or tk != melon_key(m_title):
         return False
-    a, b = melon_key(artist), melon_key(m_artist)
-    if a and (a == b or (len(a) >= 2 and len(b) >= 2 and (a in b or b in a))):
+    a = melon_key(artist)
+    if a and a == melon_key(m_artist):
         return True
-    # 이름별로 나눠, 적은 쪽 이름이 전부 상대에 있으면 같은 가수 (순서 무관, 괄호 안 별칭 포함)
-    na, nb = _artist_names(artist), _artist_names(m_artist)
-    short, long_ = (na, nb) if len(na) <= len(nb) else (nb, na)
-    return bool(short) and all(any(x & y for y in long_) for x in short)
+    # 이름별로 나눠, TJ 쪽 이름이 전부 멜론 쪽에 있으면 같은 가수 (순서 무관, 멜론이 객원을 더 적는 건 허용).
+    # 반대 방향은 안 본다: "Earth, Wind & Fire"를 쪼갠 "Fire"가 맞는 줄로 보이면 안 된다
+    na, nb = _artist_names(artist), _artist_names(m_artist, aliases=True)
+    return bool(na) and all(any(x & y for y in nb) for x in na)
 
 
 class MelonRow(NamedTuple):

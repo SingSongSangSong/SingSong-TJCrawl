@@ -20,7 +20,7 @@ def test_melon_query():
 @pytest.mark.parametrize("t,a,mt,ma,same", [
     ("가시", "버즈", "가시", "버즈 (Buzz)", True),
     ("가시(MR)", "버즈", "가시", "버즈", True),
-    ("사랑", "다비치,씨야", "사랑", "다비치, 씨야, 지연", True),   # 한쪽이 포함
+    ("사랑", "다비치,씨야", "사랑", "다비치, 씨야, 지연", True),   # 이름 묶음 규칙
     ("가시", "버즈", "가시", "다른가수", False),
     ("가시", "버즈", "가시나무", "버즈", False),
     ("우산", "비", "우산", "비와이", False),                      # 한 글자는 같아야만
@@ -35,6 +35,17 @@ def test_melon_query():
     ("그리운 금강산", "가곡", "그리운 금강산", "임선혜, 유채훈", False),
     ("듀엣", "A,B", "듀엣", "A, C", False),                       # 짧은 쪽 이름이 빠짐
     ("노래", "다비치", "노래", "다비치, 씨야, 지연", True),
+    ("집시여인", "이치현과벗님들", "집시여인", "이치현과 벗님들", True),
+    # TJ 쪽 괄호는 별칭이 아니다: 멤버 곡에 그룹 표지가 붙으면 안 된다
+    ("사랑", "태연(소녀시대)", "사랑", "소녀시대 (GIRLS' GENERATION)", False),
+    ("X", "A(B)", "X", "C(B)", False),
+    ("X", "싹쓰리(유두래곤, 린다G, 비룡)", "X", "비룡", False),
+    # 글 일부가 겹친다고 같은 가수가 아니다
+    ("사랑", "이수", "사랑", "이수영", False),
+    ("Hello", "Eve", "Hello", "Steve Wonder", False),
+    ("Home", "Ali", "Home", "Alicia Keys", False),
+    ("X", "Various Artists", "X", "Various", False),
+    ("X", "Earth, Wind & Fire", "X", "Fire", False),
 ])
 def test_same_song(t, a, mt, ma, same):
     assert crawl.same_song(t, a, mt, ma) is same
