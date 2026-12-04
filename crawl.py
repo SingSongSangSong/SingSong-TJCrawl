@@ -225,10 +225,12 @@ def parse_melon_search(html: str) -> list[MelonRow]:
     rows = []
     for tr in trs:
         box = tr.select_one("input.input_check")
-        title = tr.select_one("a.fc_gray")
+        cell = tr.select_one("td.t_left")  # 제목 칸: 가수·앨범 칸은 뒤따르는 td
+        title = cell and (cell.select_one("a.fc_gray[title]")
+                          or cell.select_one("div.ellipsis > span[title]"))  # 서비스 종료 줄(no_result)은 a가 없다
         artists = [a.get_text(strip=True) for a in tr.select("div#artistName > a.fc_mgray")]
         song_id = box.get("value", "") if box else ""
-        if not (song_id.isdecimal() and title and title.get("title") and artists and all(artists)):
+        if not (song_id.isdecimal() and title and title["title"] and artists and all(artists)):
             raise CrawlError(f"멜론 곡 줄에서 번호·제목·가수를 못 찾았다: {str(tr)[:200]}")
         m = re.search(r"goAlbumDetail\('(\d+)'\)", str(tr))
         rows.append(MelonRow(song_id, title["title"], ", ".join(artists), m.group(1) if m else None))

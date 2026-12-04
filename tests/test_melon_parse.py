@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 import pytest
 import crawl
@@ -32,7 +33,9 @@ def test_same_song(t, a, mt, ma, same):
 def test_parse_search():
     rows = crawl.parse_melon_search(read("melon_search.html"))
     assert rows == [crawl.MelonRow("732519", "가시", "버즈", "300646"),
-                    crawl.MelonRow("111", "가시", "다른가수, 둘째", "222")]
+                    crawl.MelonRow("111", "가시", "다른가수, 둘째", "222"),
+                    crawl.MelonRow("4105569", "가로수\xa0그늘\xa0아래\xa0서면",  # 실제 응답의 제목은 NBSP로 이어져 있다
+                                    "문명진", "2184016")]
 
 def test_parse_search_empty_and_unknown():
     assert crawl.parse_melon_search(read("melon_empty.html")) == []
@@ -75,3 +78,8 @@ def test_parse_search_empty_artist_or_no_rows_fails():
         crawl.parse_melon_search(html.replace(f">{first_artist}</a>", "></a>", 1))
     with pytest.raises(crawl.CrawlError):
         crawl.parse_melon_search('<form id="frm_defaultList"><table><tbody></tbody></table></form>')
+
+def test_parse_search_row_without_title_raises():
+    html = re.sub(r"<span title=[^>]*>", "<span>", read("melon_search.html"))
+    with pytest.raises(crawl.CrawlError):
+        crawl.parse_melon_search(html)
