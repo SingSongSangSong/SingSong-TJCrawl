@@ -490,6 +490,43 @@ def run_melon_fetch(http, targets, out: Path, limit: int | None = None) -> dict:
     return stat
 
 
+def run_melon_load(conn, results: Path, dry_run: bool) -> dict:
+    """결과 파일로 song_info의 비어 있는 album·melon_song_id만 채운다. 이미 채워진 곡은 건드리지 않는다."""
+    done = read_results(results)
+    if not done:
+        raise CrawlError(f"{results}에 결과가 없다. melon-fetch를 먼저 돌린다")
+    songs = conn.execute("select song_info_id, song_name, artist_name, country from song_info "
+                         "where melon_song_id is null and deleted_at is null").fetchall()
+    stat = {"result_keys": len(done), "result_found": sum(1 for r in done.values() if r.get("found")),
+            "songs_empty": 0, "to_fill": 0, "to_fill_by_country": Counter(), "no_image": 0,
+            "not_found": 0, "not_searched": 0}
+    rows = []
+    for song_id, title, artist, country in songs:
+        tk, ak = melon_key(title), melon_key(artist)
+        if not tk:
+            stat["songs_empty"] += 1
+        elif (r := done.get(f"{tk}\t{ak}")) is None:
+            stat["not_searched"] += 1
+        elif not r.get("found"):
+            stat["not_found"] += 1
+        else:
+            stat["to_fill"] += 1
+            stat["to_fill_by_country"][country] += 1
+            stat["no_image"] += r.get("image") is None
+            rows.append((r.get("image"), str(r["melon_song_id"]), song_id))
+    stat["to_fill_by_country"] = dict(stat["to_fill_by_country"])
+    if not dry_run:
+        stat["updated"] = 0
+        for i in range(0, len(rows), 1000):
+            with conn.cursor() as cur:
+                cur.executemany("UPDATE song_info SET album=%s, melon_song_id=%s "
+                                "WHERE song_info_id=%s AND melon_song_id IS NULL", rows[i:i + 1000])
+                stat["updated"] += cur.rowcount
+            conn.commit()
+    print(", ".join(f"{k} {v}" for k, v in stat.items()))
+    return stat
+
+
 NEW_URL = "https://www.tjmedia.com/legacy/api/newSongOfMonth"
 CHART_URL = "https://www.tjmedia.com/legacy/api/topAndHot100"
 
@@ -547,6 +584,9 @@ def main(argv: list[str] | None = None) -> int:
     m = sub.add_parser("melon-fetch", help="멜론에서 앨범 표지 주소를 찾아 파일에 쌓는다(이어 받기)")
     m.add_argument("--out", type=Path, default=Path("data/melon/results.jsonl"))
     m.add_argument("--limit", type=int)
+    ml = sub.add_parser("melon-load", help="멜론 결과로 비어 있는 album·melon_song_id를 채운다")
+    ml.add_argument("--dry-run", action="store_true")
+    ml.add_argument("--results", type=Path, default=Path("data/melon/results.jsonl"))
     sub.add_parser("new", help="지난달 신곡을 넣는다")
     sub.add_parser("chart", help="주간 TOP100을 tj_score에 반영한다")
     args = ap.parse_args(argv)
@@ -557,6 +597,9 @@ def main(argv: list[str] | None = None) -> int:
             with connect() as conn:  # 이틀 걸리는 받기 동안 연결을 잡고 있지 않도록 읽고 바로 닫는다
                 targets = melon_targets(conn)
             run_melon_fetch(TJ(pause=1, retry_waits=(30,), follow_redirects=True), targets, args.out, args.limit)
+        elif args.mode == "melon-load":
+            with connect() as conn:
+                run_melon_load(conn, args.results, args.dry_run)
         elif args.mode in ("new", "chart"):
             with connect() as conn:  # DB 설정 오류가 TJ 요청보다 먼저 드러나도록 먼저 연결
                 run = run_new if args.mode == "new" else run_chart
