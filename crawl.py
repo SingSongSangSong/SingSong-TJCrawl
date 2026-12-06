@@ -644,8 +644,9 @@ def run_melon_job(conn, http, today: date, limit: int = MELON_JOB_LIMIT) -> dict
         if stat["searched"] + stat["details"] + 1 > limit:
             break
         try:
-            pages[sid] = parse_melon_song(http.request("GET", MELON_DETAIL_URL, params={"songId": sid}))
-            stat["details"] += 1
+            html = http.request("GET", MELON_DETAIL_URL, params={"songId": sid})
+            stat["details"] += 1  # 보낸 요청은 읽기에 실패해도 센다
+            pages[sid] = parse_melon_song(html)
             stat["meta"] += _melon_meta(conn, ids, sid, pages[sid])
             conn.commit()
             fails = 0
@@ -708,9 +709,9 @@ def run_melon_job(conn, http, today: date, limit: int = MELON_JOB_LIMIT) -> dict
             image = None
             if hit:
                 if hit.song_id not in pages:
-                    pages[hit.song_id] = parse_melon_song(
-                        http.request("GET", MELON_DETAIL_URL, params={"songId": hit.song_id}))
+                    html = http.request("GET", MELON_DETAIL_URL, params={"songId": hit.song_id})
                     stat["details"] += 1
+                    pages[hit.song_id] = parse_melon_song(html)
                 song = pages[hit.song_id]
                 image = song.image
                 stat["updated"] += _melon_fill(conn, ids, image, hit.song_id)

@@ -294,3 +294,15 @@ def test_detail_only_block_is_recorded_and_same_day_run_sends_nothing(conn):
     http = Fake()
     crawl.run_melon_job(conn, http, crawl.datetime.now(crawl.KST).date())
     assert http.calls == []
+
+
+def test_detail_only_failed_requests_count_toward_limit(conn):
+    table(conn)
+    ids = ["100", "732519"] * 3  # 실패·성공이 번갈아
+    for i, sid in enumerate(ids, 1):
+        add(conn, i, f"곡{i}", "버즈", song_id=f"{sid}{i}" if sid == "100" else sid)
+    # 같은 melon_song_id는 한 묶음이라 곡 id를 서로 다르게 만든다
+    conn.execute("update song_info set melon_song_id = '732519' || song_info_id where melon_song_id = '732519'")
+    http = Broken({f"100{i}" for i in range(1, 7)})
+    crawl.run_melon_job(conn, http, TODAY, limit=4)
+    assert len(http.calls) <= 4
