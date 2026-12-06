@@ -16,6 +16,7 @@ from typing import NamedTuple
 from zoneinfo import ZoneInfo
 
 import psycopg
+from psycopg.types.json import Jsonb
 import requests
 from bs4 import BeautifulSoup
 
@@ -570,6 +571,111 @@ def run_melon_load(conn, results: Path, dry_run: bool) -> dict:
     return stat
 
 
+MELON_SEARCH_DDL = """CREATE TABLE IF NOT EXISTS melon_search (
+  search_key   text PRIMARY KEY,      -- "정리한 제목\t정리한 가수", 막힘은 '!blocked'
+  found        boolean NOT NULL,
+  melon_song_id text,
+  album_id     text,
+  image        text,
+  rows         jsonb NOT NULL DEFAULT '[]',  -- 검색 결과 앞 5줄 (규칙 바꾸면 다시 맞춤)
+  searched_at  timestamptz NOT NULL DEFAULT now()
+)"""
+MELON_BLOCK_KEY = "!blocked"
+_MELON_UPSERT = ("INSERT INTO melon_search (search_key, found, melon_song_id, album_id, image, rows, searched_at) "
+                 "VALUES (%s, %s, %s, %s, %s, %s, now()) ON CONFLICT (search_key) DO UPDATE SET "
+                 "found = EXCLUDED.found, melon_song_id = EXCLUDED.melon_song_id, album_id = EXCLUDED.album_id, "
+                 "image = EXCLUDED.image, rows = EXCLUDED.rows, searched_at = now()")
+
+
+def ensure_melon_search(conn) -> None:
+    conn.execute(MELON_SEARCH_DDL)
+    conn.commit()
+
+
+def run_melon_job(conn, http, today: date, limit: int = 400) -> dict:
+    """멜론을 limit번까지 검색해 찾은 곡의 album·melon_song_id를 바로 채우고, 결과는 melon_search에 남긴다."""
+    stat = dict.fromkeys(("groups", "searched", "found", "not_found", "rematched", "details", "skipped_empty",
+                          "stored", "updated"), 0)
+    if conn.execute("SELECT 1 FROM melon_search WHERE search_key = %s AND (searched_at AT TIME ZONE 'Asia/Seoul')::date = %s",
+                    (MELON_BLOCK_KEY, today)).fetchone():
+        print("멜론이 막아서 내일까지 쉰다")
+        conn.rollback()
+        return stat
+    groups: dict[str, tuple[str, str, str, list[int]]] = {}  # 키 → (검색어, 제목, 가수, song_info_id들)
+    for song_id, title, artist in melon_targets(conn):
+        q = melon_query(title, artist)
+        if q is None:
+            stat["skipped_empty"] += 1
+        else:
+            groups.setdefault(f"{melon_key(title)}\t{melon_key(artist)}", (q, title, artist, []))[3].append(song_id)
+    stat["groups"] = len(groups)
+    done = {r[0]: r for r in conn.execute("SELECT search_key, found, melon_song_id, album_id, image, rows FROM melon_search")}
+    images = {r[3]: r[4] for r in done.values() if r[1] and r[3] and r[4]}
+    conn.commit()
+    empty = 0
+    for n, (key, (q, title, artist, ids)) in enumerate(groups.items(), 1):
+        try:
+            old = done.get(key)
+            if old is None:
+                if stat["searched"] >= limit:
+                    break
+                rows = parse_melon_search(http.request("GET", MELON_SEARCH_URL, params={"q": q}))[:5]
+                stat["searched"] += 1
+                empty = 0 if rows else empty + 1
+            elif old[1] is False and old[5]:
+                rows = [MelonRow(*r) for r in old[5]]
+            elif old[1]:
+                hit = pick(title, artist, [MelonRow(*r) for r in old[5] or []])
+                if hit and hit.song_id == str(old[2]):
+                    stat["stored"] += 1
+                    stat["updated"] += _melon_fill(conn, ids, old[4], hit.song_id)
+                    conn.commit()
+                continue
+            else:
+                continue
+            hit = pick(title, artist, rows)
+            if old is not None:
+                if hit is None:
+                    continue
+                stat["rematched"] += 1
+            image = None
+            if hit:
+                image = images.get(hit.album_id) if hit.album_id else None
+                if image is None:
+                    image = parse_melon_detail(http.request("GET", MELON_DETAIL_URL, params={"songId": hit.song_id}))
+                    stat["details"] += 1
+                    if image and hit.album_id:
+                        images[hit.album_id] = image
+                stat["updated"] += _melon_fill(conn, ids, image, hit.song_id)
+            if old is None:
+                stat["found" if hit else "not_found"] += 1
+            conn.execute(_MELON_UPSERT, (key, hit is not None, hit and hit.song_id, hit and hit.album_id, image,
+                                         Jsonb([list(r) for r in rows])))
+            conn.commit()
+            if empty >= MELON_EMPTY_LIMIT:
+                raise CrawlError(f"검색 결과 없음이 {MELON_EMPTY_LIMIT}번 이어졌다: 차단이거나 쪽 모양이 바뀌었을 수 있다")
+            if n % 100 == 0:
+                print(f"{n}/{len(groups)}묶음 확인, 검색 {stat['searched']}회")
+        except Blocked:
+            conn.rollback()
+            conn.execute(_MELON_UPSERT, (MELON_BLOCK_KEY, False, None, None, None, Jsonb([])))
+            conn.commit()
+            print(f"막힘: {key!r} q={q!r}")
+            raise
+        except CrawlError:
+            print(f"멈춘 묶음: {key!r} q={q!r}")
+            raise
+    print(", ".join(f"{k} {v}" for k, v in stat.items()))
+    return stat
+
+
+def _melon_fill(conn, ids: list[int], image: str | None, melon_song_id: str) -> int:
+    with conn.cursor() as cur:
+        cur.executemany("UPDATE song_info SET album = COALESCE(NULLIF(album, ''), %s, album), melon_song_id = %s "
+                        "WHERE song_info_id = %s AND melon_song_id IS NULL", [(image, melon_song_id, i) for i in ids])
+        return cur.rowcount
+
+
 NEW_URL = "https://www.tjmedia.com/legacy/api/newSongOfMonth"
 CHART_URL = "https://www.tjmedia.com/legacy/api/topAndHot100"
 
@@ -631,6 +737,9 @@ def main(argv: list[str] | None = None) -> int:
     ml = sub.add_parser("melon-load", help="멜론 결과로 비어 있는 album·melon_song_id를 채운다")
     ml.add_argument("--dry-run", action="store_true")
     ml.add_argument("--results", type=Path, default=Path("data/melon/results.jsonl"))
+    mj = sub.add_parser("melon", help="멜론을 한도만큼 검색해 곡을 바로 채운다(CronJob용)")
+    mj.add_argument("--limit", type=int, default=400, help="한 번에 검색할 최대 횟수")
+    mj.add_argument("--pause", type=float, default=MELON_PAUSE, help="요청 사이 쉬는 초")
     sub.add_parser("new", help="지난달 신곡을 넣는다")
     sub.add_parser("chart", help="주간 TOP100을 tj_score에 반영한다")
     args = ap.parse_args(argv)
@@ -644,6 +753,11 @@ def main(argv: list[str] | None = None) -> int:
         elif args.mode == "melon-load":
             with connect() as conn:
                 run_melon_load(conn, args.results, args.dry_run)
+        elif args.mode == "melon":
+            with connect() as conn:
+                ensure_melon_search(conn)
+                run_melon_job(conn, TJ(pause=args.pause, retry_waits=(30,), follow_redirects=True),
+                              datetime.now(KST).date(), args.limit)
         elif args.mode in ("new", "chart"):
             with connect() as conn:  # DB 설정 오류가 TJ 요청보다 먼저 드러나도록 먼저 연결
                 run = run_new if args.mode == "new" else run_chart
