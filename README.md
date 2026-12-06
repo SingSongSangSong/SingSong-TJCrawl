@@ -16,6 +16,7 @@ python crawl.py <모드>
 | `backfill-load [--dry-run]` | 저장한 파일을 읽어 DB에 넣기 | 손으로, 한 번 | 0번 |
 | `melon-fetch [--limit N] [--out 파일]` | 멜론에서 앨범 그림 주소를 찾아 `data/melon/results.jsonl`에 쌓기 (DB는 읽기만) | 손으로, 한 번 | 0번 (멜론에 요청) |
 | `melon-load [--dry-run] [--results 파일]` | 그 결과로 비어 있는 `album`·`melon_song_id` 채우기 | 손으로, 한 번 | 0번 |
+| `melon [--limit 250] [--pause 6]` | 멜론을 한도만큼 검색해 곡을 바로 채우고 결과는 `melon_search` 표에 남기기 | 클러스터 CronJob, 매시간 | 0번 (멜론에 요청) |
 
 `N`은 `KOR`, `ENG`, `JPN`, `D`는 `0`~`9`다. `new`와 `chart`는 이미지 진입점이 `python crawl.py`라서 CronJob에서는 `args: ["new"]`, `["chart"]`만 준다. 이미지는 UID 65532로 돈다.
 
@@ -92,4 +93,6 @@ TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:54329/postgres .venv/
 - 멜론이 403·406·429를 주면 사이트가 우리를 거절하는 것이다. 프로그램이 바로 끝나며, 그날은 멈추고 같은 날 다시 시도하지 않고 우회도 하지 않는다.
 - 멈출 때 `멈춘 묶음: …`으로 어느 묶음에서 멈췄는지 찍는다. 검색이 실제로 결과 없음 30번(`MELON_EMPTY_LIMIT`)을 연달아 받아도 차단이거나 쪽 모양이 바뀐 것으로 보고 멈춘다.
 - 어떻게 해도 매번 실패하는 묶음은 결과 파일 끝에 `{"key": "<키>", "found": false, "rows": []}` 한 줄을 덧붙여 건너뛸 수 있다.
+- `melon`은 같은 일을 클러스터 CronJob이 매시간 한도(`--limit`)만큼 한다. 검색 기록은 DB의 `melon_search` 표에 있고, 맥에서 `melon-fetch`와 동시에 돌리지 않는다. 멜론이 막으면(403·406·429) 그날은 더 보내지 않고 실패로 끝낸다.
+- `melon`에서 한 묶음이 계속 실패하면 그 줄을 남겨 다음 실행부터 건너뛴다(오류로 끝나면 자동으로 남는다). 손으로 건너뛰려면 `insert into melon_search(search_key, found) values ('<제목키>\t<가수키>', false) on conflict (search_key) do update set found=false, rows='[]'`, 건너뛴 묶음을 다시 시도하려면 그 줄을 지운다.
 - 필요한 환경변수는 위의 `DB_*`와 같다. 두 명령 모두 DB 연결이 필요하다(`melon-fetch`는 대상 곡을 읽기만 한다).
