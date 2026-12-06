@@ -266,15 +266,37 @@ def parse_melon_search(html: str) -> list[MelonRow]:
     return rows
 
 
-def parse_melon_detail(html: str) -> str | None:
-    """멜론 곡 쪽 → 앨범 표지 주소. 기본 그림이거나 모양이 다르면 None, 곡 쪽이 아니면 CrawlError."""
+class MelonSong(NamedTuple):
+    image: str | None
+    genre: str | None
+    released: str | None
+    year: int | None
+    lyrics: str | None
+
+
+def parse_melon_song(html: str) -> MelonSong:
+    """멜론 곡 쪽 → 표지·장르·발매일·연도·가사. 없는 값은 None, 곡 쪽이 아니면 CrawlError."""
     soup = BeautifulSoup(html, "html.parser")
     if soup.select_one('meta[property="og:title"]') is None:
         raise CrawlError(f"멜론 곡 쪽이 아니다: 차단·점검이거나 모양이 바뀌었다 ({soup.get_text(' ', strip=True)[:80]})")
     img = soup.select_one('meta[property="og:image"]')
     url = img.get("content", "") if img else ""
     ok = url.startswith("https://cdnimg.melon.co.kr/") and "/album/images/" in url and len(url) <= 255
-    return url if ok else None
+    # 쪽 아래쪽 플레이리스트 div.meta와 섞이지 않게 section_info 안에서만
+    info = {_squash(dt.get_text()): _squash(dd.get_text()) or None
+            for dt in soup.select("div.section_info div.meta dl.list dt") if (dd := dt.find_next_sibling("dd"))}
+    released = info.get("발매일")
+    year = int(released[:4]) if released and released[:4].isdecimal() and 1900 <= int(released[:4]) <= 2100 else None
+    lyric = soup.select_one("#d_video_summary")
+    for br in lyric.find_all("br") if lyric else []:
+        br.replace_with("\n")
+    lines = [ln.strip() for ln in lyric.get_text().split("\n")] if lyric else []  # get_text는 HTML 주석을 뺀다
+    return MelonSong(url if ok else None, info.get("장르"), released, year, "\n".join(ln for ln in lines if ln) or None)
+
+
+def parse_melon_detail(html: str) -> str | None:
+    """멜론 곡 쪽 → 앨범 표지 주소. 기본 그림이거나 모양이 다르면 None, 곡 쪽이 아니면 CrawlError."""
+    return parse_melon_song(html).image
 
 
 def pick(title: str, artist: str, rows: list[MelonRow]) -> MelonRow | None:

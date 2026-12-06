@@ -76,6 +76,27 @@ def test_parse_detail():
     with pytest.raises(crawl.CrawlError):
         crawl.parse_melon_detail("<html>로그인</html>")
 
+def test_parse_song_meta_and_lyrics():
+    s = crawl.parse_melon_song(read("melon_song.html"))
+    assert s.image.startswith("https://cdnimg.melon.co.kr/cm2/album/images/003/00/646/")
+    assert (s.genre, s.released, s.year) == ("록/메탈, 발라드", "2003.05.24", 2003)
+    assert s.lyrics == "가짜 첫 줄\n가짜 둘째 줄"
+
+@pytest.mark.parametrize("released, year", [("2003.05", 2003), ("-", None), ("", None), ("0000.00.00", None)])
+def test_parse_song_year(released, year):
+    og = '<meta property="og:title" content="a - b"/>'
+    html = og + f'<div class="section_info"><div class="meta"><dl class="list"><dt>발매일</dt><dd>{released}</dd></dl></div></div>'
+    assert crawl.parse_melon_song(html).year == year
+
+def test_parse_song_without_meta_or_lyrics():
+    og = '<meta property="og:title" content="a - b"/>'
+    other = '<div class="meta"><dl class="list"><dt>장르</dt><dd>플레이리스트</dd></dl></div>'
+    assert crawl.parse_melon_song(og + other + '<div class="lyric" id="d_video_summary">  </div>') == (None, None, None, None, None)
+
+def test_parse_song_not_a_song_page():
+    with pytest.raises(crawl.CrawlError):
+        crawl.parse_melon_song("<html>로그인</html>")
+
 def test_pick_first_match_within_top5():
     R = crawl.MelonRow
     rows = [R("1", "가시", "다른가수", None), R("2", "가시", "버즈", "9"), R("3", "가시", "버즈", "8")]
