@@ -13,7 +13,7 @@ def conn():
     ddl = (Path(__file__).parent / "song_info.sql").read_text(encoding="utf-8")
     with psycopg.connect(url) as c:
         # 임시 테이블이라 연결이 닫히면 사라진다
-        c.execute(ddl.replace("create table", "create temp table", 1))
+        c.execute(ddl.replace("create table", "create temp table"))
         yield c
         c.rollback()
 

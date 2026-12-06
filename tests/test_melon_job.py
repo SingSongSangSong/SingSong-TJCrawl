@@ -92,13 +92,53 @@ def test_rematch_stored_rows_without_search(conn):
     assert stored(conn)["가시\t버즈"][:2] == (True, "732519")
 
 
-def test_limit_counts_searches(conn):
+def raw(conn):
+    return {r[0]: r[1:] for r in conn.execute(
+        "select song_info_id, melon_song_id, genre, year, lyrics from raw_song_info")}
+
+
+def meta(conn):
+    return {r[0]: r[1:] for r in conn.execute("select song_info_id, genre, year from song_info")}
+
+
+def test_found_song_gets_genre_year_and_raw_lyrics(conn):
+    seed(conn)
+    s = crawl.run_melon_job(conn, Fake(searches={"가시 버즈": "search"}), TODAY)
+    assert s["meta"] == 2 and s["details"] == 1
+    assert meta(conn)[1] == meta(conn)[2] == ("록/메탈, 발라드", 2003) and meta(conn)[3] == (None, None)
+    assert raw(conn)[1] == ("732519", "록/메탈, 발라드", "2003.05.24", "가짜 첫 줄\n가짜 둘째 줄") and 3 not in raw(conn)
+
+
+def test_existing_genre_year_and_raw_row_are_kept(conn):
     table(conn)
-    for i in range(5):
-        add(conn, i + 1, f"곡{i}", "가수")
+    add(conn, 1, "가시", "버즈")
+    conn.execute("update song_info set genre = '옛장르', year = 1999 where song_info_id = 1")
+    conn.execute("insert into raw_song_info (song_number, song_name, artist_name, lyrics, song_info_id) values (1, '가시', '버즈', '옛가사', 1)")
+    crawl.run_melon_job(conn, Fake(searches={"가시 버즈": "search"}), TODAY)
+    assert meta(conn)[1] == ("옛장르", 1999)
+    assert conn.execute("select count(*), max(lyrics) from raw_song_info").fetchone() == (1, "옛가사")
+
+
+def test_limit_counts_all_melon_requests(conn):
+    seed(conn)  # 가시 묶음(찾음 → 검색 + 곡 쪽), 없는곡 묶음(못 찾음)
+    http = Fake(searches={"가시 버즈": "search"})
+    s = crawl.run_melon_job(conn, http, TODAY, limit=3)
+    assert len(http.calls) == 2 and s["searched"] == 1  # 남은 한도 1 → 다음 검색은 안 한다
     http = Fake()
-    assert crawl.run_melon_job(conn, http, TODAY, limit=2)["searched"] == 2
-    assert http.count(crawl.MELON_SEARCH_URL) == 2
+    crawl.run_melon_job(conn, http, TODAY, limit=3)
+    assert http.count(crawl.MELON_SEARCH_URL) == 1  # 이제 한도 3 안에서 없는곡 검색
+
+
+def test_rematch_song_page_requests_respect_limit(conn):
+    table(conn)
+    for i, (t, sid) in enumerate([("가시", "732519"), ("다른곡", "111")], 1):
+        conn.execute("insert into melon_search (search_key, found, rows) values (%s, false, %s)",
+                     (f"{t}\t버즈", f'[["{sid}","{t}","버즈","1"]]'))
+        add(conn, i, t, "버즈")
+    http = Fake()
+    s = crawl.run_melon_job(conn, http, TODAY, limit=1)
+    assert len(http.calls) <= 1 and s["details"] == 1 and s["rematched"] == 1
+    assert crawl.run_melon_job(conn, Fake(), TODAY, limit=1)["rematched"] == 1
 
 
 def test_never_overwrites_existing_album(conn):
@@ -175,4 +215,94 @@ def test_cli_melon_parses_limit(monkeypatch):
     http = seen.pop("http")
     assert (http.pause, http.retry_waits, http.follow_redirects) == (6, (30,), True)
     assert seen == {"ensured": "C", "today": crawl.datetime.now(crawl.KST).date(), "limit": 5}
-    assert crawl.main(["melon"]) == 0 and seen["limit"] == 250
+    assert crawl.main(["melon"]) == 0 and seen["limit"] == 450
+
+
+def test_matched_song_without_raw_row_gets_detail_only(conn):
+    table(conn)
+    add(conn, 1, "가시", "버즈", song_id="732519")
+    add(conn, 2, "가시 (MR)", "버즈", song_id="732519")
+    http = Fake()
+    crawl.run_melon_job(conn, http, TODAY)
+    assert http.count(crawl.MELON_DETAIL_URL) == 1 and http.count(crawl.MELON_SEARCH_URL) == 0
+    assert set(raw(conn)) == {1, 2} and meta(conn)[1] == ("록/메탈, 발라드", 2003)
+    assert crawl.run_melon_job(conn, http, TODAY)["details"] == 0
+
+
+def test_detail_only_runs_before_searches_and_counts_toward_limit(conn):
+    table(conn)
+    add(conn, 1, "가시", "버즈", song_id="732519")
+    add(conn, 2, "없는곡", "버즈")
+    http = Fake()
+    crawl.run_melon_job(conn, http, TODAY, limit=2)
+    assert [u for u, _ in http.calls] == [crawl.MELON_DETAIL_URL]  # 남은 한도 1 → 검색 안 함
+
+
+class Broken(Fake):
+    """songId가 bad에 들어 있으면 곡 쪽이 아닌 HTML을 돌려준다."""
+
+    def __init__(self, bad):
+        super().__init__()
+        self.bad = bad
+
+    def request(self, method, url, params=None, **kw):
+        if params.get("songId") in self.bad:
+            self.calls.append((url, params))
+            return "<html>점검 중</html>"
+        return super().request(method, url, params, **kw)
+
+
+def test_detail_only_crawl_error_is_recorded_and_skipped(conn):
+    table(conn)
+    add(conn, 1, "가시", "버즈", song_id="732519")
+    s = crawl.run_melon_job(conn, Broken({"732519"}), TODAY)
+    assert s["detail_failed"] == 1
+    conn.rollback()
+    assert raw(conn)[1] == ("732519", None, None, None)
+    http = Fake()
+    crawl.run_melon_job(conn, http, TODAY)
+    assert http.count(crawl.MELON_DETAIL_URL) == 0
+
+
+def test_detail_only_five_failures_in_a_row_stop_the_job(conn):
+    table(conn)
+    ids = [str(100 + i) for i in range(5)]
+    for i, sid in enumerate(ids, 1):
+        add(conn, i, f"곡{i}", "버즈", song_id=sid)
+    with pytest.raises(crawl.CrawlError):
+        crawl.run_melon_job(conn, Broken(set(ids)), TODAY)
+    conn.rollback()
+    assert len(raw(conn)) == 5 and all(v[1:] == (None, None, None) for v in raw(conn).values())
+
+
+def test_detail_only_one_failure_does_not_stop_next_song(conn):
+    table(conn)
+    add(conn, 1, "곡1", "버즈", song_id="100")
+    add(conn, 2, "가시", "버즈", song_id="732519")
+    s = crawl.run_melon_job(conn, Broken({"100"}), TODAY)
+    assert s["detail_failed"] == 1 and s["meta"] == 1
+    assert raw(conn)[1] == ("100", None, None, None) and meta(conn)[2] == ("록/메탈, 발라드", 2003)
+
+
+def test_detail_only_block_is_recorded_and_same_day_run_sends_nothing(conn):
+    table(conn)
+    add(conn, 1, "가시", "버즈", song_id="732519")
+    with pytest.raises(crawl.Blocked):
+        crawl.run_melon_job(conn, BlockedHttp(), TODAY)
+    conn.rollback()
+    assert stored(conn)[crawl.MELON_BLOCK_KEY][0] is False and raw(conn) == {}
+    http = Fake()
+    crawl.run_melon_job(conn, http, crawl.datetime.now(crawl.KST).date())
+    assert http.calls == []
+
+
+def test_detail_only_failed_requests_count_toward_limit(conn):
+    table(conn)
+    ids = ["100", "732519"] * 3  # 실패·성공이 번갈아
+    for i, sid in enumerate(ids, 1):
+        add(conn, i, f"곡{i}", "버즈", song_id=f"{sid}{i}" if sid == "100" else sid)
+    # 같은 melon_song_id는 한 묶음이라 곡 id를 서로 다르게 만든다
+    conn.execute("update song_info set melon_song_id = '732519' || song_info_id where melon_song_id = '732519'")
+    http = Broken({f"100{i}" for i in range(1, 7)})
+    crawl.run_melon_job(conn, http, TODAY, limit=4)
+    assert len(http.calls) <= 4
