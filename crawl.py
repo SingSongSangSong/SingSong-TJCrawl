@@ -615,6 +615,15 @@ def ensure_melon_search(conn) -> None:
     conn.commit()
 
 
+def melon_detail_targets(conn) -> list[tuple[str, list[int]]]:
+    """melon_song_id는 있는데 raw_song_info 줄이 없는 곡을 melon_song_id별로 묶는다(가장 작은 song_info_id 순)."""
+    return [(r[0], r[1]) for r in conn.execute(
+        "select s.melon_song_id, array_agg(s.song_info_id order by s.song_info_id) from song_info s "
+        "where s.melon_song_id is not null and s.deleted_at is null "
+        "and not exists (select 1 from raw_song_info r where r.song_info_id = s.song_info_id) "
+        "group by s.melon_song_id order by min(s.song_info_id)")]
+
+
 def run_melon_job(conn, http, today: date, limit: int = MELON_JOB_LIMIT) -> dict:
     """멜론 요청(검색+곡 쪽)을 limit번까지 보내 찾은 곡의 album·melon_song_id·장르·연도·가사를 채우고, 결과는 melon_search에 남긴다."""
     stat = dict.fromkeys(("groups", "searched", "found", "not_found", "rematched", "details", "skipped_empty",
@@ -624,6 +633,29 @@ def run_melon_job(conn, http, today: date, limit: int = MELON_JOB_LIMIT) -> dict
         print("멜론이 막아서 내일까지 쉰다")
         conn.rollback()
         return stat
+    pages: dict[str, MelonSong] = {}  # 이번 실행에서 받은 곡 쪽
+    queue = melon_detail_targets(conn)
+    conn.commit()
+    for sid, ids in queue:  # 이미 찾은 곡은 검색 없이 곡 쪽만 받는다
+        if stat["searched"] + stat["details"] + 1 > limit:
+            break
+        try:
+            pages[sid] = parse_melon_song(http.request("GET", MELON_DETAIL_URL, params={"songId": sid}))
+            stat["details"] += 1
+            stat["meta"] += _melon_meta(conn, ids, sid, pages[sid])
+            conn.commit()
+        except Blocked:
+            conn.rollback()
+            conn.execute(_MELON_UPSERT, (MELON_BLOCK_KEY, False, None, None, None, Jsonb([])))
+            conn.commit()
+            print(f"멈춘 곡: melon_song_id={sid} (멜론이 막음)")
+            raise
+        except CrawlError:  # 이 곡만 계속 실패해 매시간 같은 곳에서 멈추지 않도록 빈 줄을 남긴다
+            conn.rollback()
+            _melon_meta(conn, ids, sid, MelonSong(None, None, None, None, None))
+            conn.commit()
+            print(f"멈춘 곡: melon_song_id={sid}")
+            raise
     groups: dict[str, tuple[str, str, str, list[int]]] = {}  # 키 → (검색어, 제목, 가수, song_info_id들)
     for song_id, title, artist in melon_targets(conn):
         q = melon_query(title, artist)
@@ -636,7 +668,6 @@ def run_melon_job(conn, http, today: date, limit: int = MELON_JOB_LIMIT) -> dict
         "SELECT search_key, found, melon_song_id, album_id, image, rows FROM melon_search WHERE search_key = ANY(%s)",
         (list(groups),))}
     conn.commit()
-    pages: dict[str, MelonSong] = {}  # 이번 실행에서 받은 곡 쪽
     empty = 0
     for n, (key, (q, title, artist, ids)) in enumerate(groups.items(), 1):
         recorded = False

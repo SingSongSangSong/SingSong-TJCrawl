@@ -216,3 +216,41 @@ def test_cli_melon_parses_limit(monkeypatch):
     assert (http.pause, http.retry_waits, http.follow_redirects) == (6, (30,), True)
     assert seen == {"ensured": "C", "today": crawl.datetime.now(crawl.KST).date(), "limit": 5}
     assert crawl.main(["melon"]) == 0 and seen["limit"] == 450
+
+
+def test_matched_song_without_raw_row_gets_detail_only(conn):
+    table(conn)
+    add(conn, 1, "가시", "버즈", song_id="732519")
+    add(conn, 2, "가시 (MR)", "버즈", song_id="732519")
+    http = Fake()
+    crawl.run_melon_job(conn, http, TODAY)
+    assert http.count(crawl.MELON_DETAIL_URL) == 1 and http.count(crawl.MELON_SEARCH_URL) == 0
+    assert set(raw(conn)) == {1, 2} and meta(conn)[1] == ("록/메탈, 발라드", 2003)
+    assert crawl.run_melon_job(conn, http, TODAY)["details"] == 0
+
+
+def test_detail_only_runs_before_searches_and_counts_toward_limit(conn):
+    table(conn)
+    add(conn, 1, "가시", "버즈", song_id="732519")
+    add(conn, 2, "없는곡", "버즈")
+    http = Fake()
+    crawl.run_melon_job(conn, http, TODAY, limit=2)
+    assert [u for u, _ in http.calls] == [crawl.MELON_DETAIL_URL]  # 남은 한도 1 → 검색 안 함
+
+
+def test_detail_only_crawl_error_is_recorded_and_skipped(conn):
+    table(conn)
+    add(conn, 1, "가시", "버즈", song_id="732519")
+
+    class Broken(Fake):
+        def request(self, method, url, params=None, **kw):
+            self.calls.append((url, params))
+            return "<html>점검 중</html>"
+
+    with pytest.raises(crawl.CrawlError):
+        crawl.run_melon_job(conn, Broken(), TODAY)
+    conn.rollback()
+    assert raw(conn)[1] == ("732519", None, None, None)
+    http = Fake()
+    crawl.run_melon_job(conn, http, TODAY)
+    assert http.count(crawl.MELON_DETAIL_URL) == 0
