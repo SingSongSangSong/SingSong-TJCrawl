@@ -41,7 +41,7 @@ def test_sends_browser_ua_and_timeouts():
     assert kw["data"] == {"k": "v"}
 
 
-@pytest.mark.parametrize("status", [403, 429])
+@pytest.mark.parametrize("status", [403, 406, 429])
 def test_blocked_stops_without_retry(status):
     tj, s, _ = make(Resp(status), Resp(200))
     with pytest.raises(crawl.Blocked):
@@ -75,3 +75,14 @@ def test_redirect_fails_without_following():
         tj.request("GET", "u")
     assert len(s.calls) == 1
     assert s.calls[0][2]["allow_redirects"] is False
+
+
+def test_custom_pause_retry_and_redirects():
+    sleeps, s = [], Session(Resp(503), Resp(200, "ok"), Resp(500), Resp(500))
+    http = crawl.TJ(session=s, sleep=sleeps.append, pause=1, retry_waits=(30,), follow_redirects=True)
+    assert http.request("GET", "u") == "ok"
+    assert sleeps == [30, 1]
+    assert s.calls[0][2]["allow_redirects"] is True
+    with pytest.raises(crawl.CrawlError):
+        http.request("GET", "u")
+    assert len(s.calls) == 4
