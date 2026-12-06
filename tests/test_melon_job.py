@@ -118,6 +118,7 @@ def test_block_is_recorded_and_same_day_run_sends_nothing(conn):
     seed(conn)
     with pytest.raises(crawl.Blocked):
         crawl.run_melon_job(conn, BlockedHttp(), TODAY)
+    conn.rollback()  # 막힘 줄이 커밋됐는지 확인
     assert stored(conn)[crawl.MELON_BLOCK_KEY][0] is False
     assert songs(conn)[1] == (None, None)
     http = Fake(searches={"가시 버즈": "search"})
@@ -156,6 +157,10 @@ def test_cli_melon_parses_limit(monkeypatch):
     seen = {}
     monkeypatch.setattr(crawl, "connect", lambda: __import__("contextlib").nullcontext("C"))
     monkeypatch.setattr(crawl, "ensure_melon_search", lambda c: seen.update(ensured=c))
-    monkeypatch.setattr(crawl, "run_melon_job", lambda c, http, today, limit: seen.update(today=today, limit=limit))
+    monkeypatch.setattr(crawl, "run_melon_job",
+                        lambda c, http, today, limit: seen.update(today=today, limit=limit, http=http))
     assert crawl.main(["melon", "--limit", "5"]) == 0
+    http = seen.pop("http")
+    assert (http.pause, http.retry_waits, http.follow_redirects) == (6, (30,), True)
     assert seen == {"ensured": "C", "today": crawl.datetime.now(crawl.KST).date(), "limit": 5}
+    assert crawl.main(["melon"]) == 0 and seen["limit"] == 250

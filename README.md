@@ -16,7 +16,7 @@ python crawl.py <모드>
 | `backfill-load [--dry-run]` | 저장한 파일을 읽어 DB에 넣기 | 손으로, 한 번 | 0번 |
 | `melon-fetch [--limit N] [--out 파일]` | 멜론에서 앨범 그림 주소를 찾아 `data/melon/results.jsonl`에 쌓기 (DB는 읽기만) | 손으로, 한 번 | 0번 (멜론에 요청) |
 | `melon-load [--dry-run] [--results 파일]` | 그 결과로 비어 있는 `album`·`melon_song_id` 채우기 | 손으로, 한 번 | 0번 |
-| `melon [--limit 400] [--pause 6]` | 멜론을 한도만큼 검색해 곡을 바로 채우고 결과는 `melon_search` 표에 남기기 | 클러스터 CronJob, 매시간 | 0번 (멜론에 요청) |
+| `melon [--limit 250] [--pause 6]` | 멜론을 한도만큼 검색해 곡을 바로 채우고 결과는 `melon_search` 표에 남기기 | 클러스터 CronJob, 매시간 | 0번 (멜론에 요청) |
 
 `N`은 `KOR`, `ENG`, `JPN`, `D`는 `0`~`9`다. `new`와 `chart`는 이미지 진입점이 `python crawl.py`라서 CronJob에서는 `args: ["new"]`, `["chart"]`만 준다. 이미지는 UID 65532로 돈다.
 
