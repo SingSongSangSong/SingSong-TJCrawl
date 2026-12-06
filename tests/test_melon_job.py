@@ -129,6 +129,18 @@ def test_limit_counts_all_melon_requests(conn):
     assert http.count(crawl.MELON_SEARCH_URL) == 1  # 이제 한도 3 안에서 없는곡 검색
 
 
+def test_rematch_song_page_requests_respect_limit(conn):
+    table(conn)
+    for i, (t, sid) in enumerate([("가시", "732519"), ("다른곡", "111")], 1):
+        conn.execute("insert into melon_search (search_key, found, rows) values (%s, false, %s)",
+                     (f"{t}\t버즈", f'[["{sid}","{t}","버즈","1"]]'))
+        add(conn, i, t, "버즈")
+    http = Fake()
+    s = crawl.run_melon_job(conn, http, TODAY, limit=1)
+    assert len(http.calls) <= 1 and s["details"] == 1 and s["rematched"] == 1
+    assert crawl.run_melon_job(conn, Fake(), TODAY, limit=1)["rematched"] == 1
+
+
 def test_never_overwrites_existing_album(conn):
     table(conn)
     add(conn, 1, "가시", "버즈", album="old.jpg")

@@ -663,6 +663,8 @@ def run_melon_job(conn, http, today: date, limit: int = MELON_JOB_LIMIT) -> dict
             if old is not None:
                 if hit is None:
                     continue
+                if hit.song_id not in pages and stat["searched"] + stat["details"] + 1 > limit:
+                    break  # 다시 맞춤 길은 요청 자리를 미리 잡지 않았다: 기록하지 않아 다음 실행이 다시 맞춘다
                 stat["rematched"] += 1
             image = None
             if hit:
