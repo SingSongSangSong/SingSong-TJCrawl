@@ -94,3 +94,18 @@ def test_new_fails_when_every_item_is_dropped(conn):
     with pytest.raises(crawl.CrawlError):
         crawl.run_new(conn, FakeTJ(body), date(2026, 12, 3))
     assert rows(conn, "song_number") == []
+
+
+def test_melon_fetch_pause_defaults_slow_and_can_be_set(monkeypatch, tmp_path):
+    class FakeConn:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def execute(self, *a): return self
+        def fetchall(self): return []
+    pauses = []
+    monkeypatch.setattr(crawl, "connect", lambda: FakeConn())
+    monkeypatch.setattr(crawl, "TJ", lambda **kw: pauses.append(kw["pause"]))
+    monkeypatch.setattr(crawl, "run_melon_fetch", lambda *a, **kw: {})
+    assert crawl.main(["melon-fetch", "--out", str(tmp_path / "r.jsonl")]) == 0
+    assert crawl.main(["melon-fetch", "--out", str(tmp_path / "r.jsonl"), "--pause", "10"]) == 0
+    assert pauses == [6, 10]

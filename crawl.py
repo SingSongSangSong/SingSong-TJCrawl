@@ -145,7 +145,7 @@ RETRY_WAITS = (10, 30)
 
 class TJ:
     """외부 사이트에 보내는 유일한 통로: 기본은 TJ용(응답마다 2초, 오류는 10·30초 뒤 두 번만 다시)이고,
-    멜론은 TJ(pause=1, retry_waits=(30,), follow_redirects=True)로 쓴다."""
+    멜론은 TJ(pause=MELON_PAUSE, retry_waits=(30,), follow_redirects=True)로 쓴다."""
 
     def __init__(self, session=None, sleep=time.sleep, *, pause=2, retry_waits=RETRY_WAITS,
                  follow_redirects=False):
@@ -437,6 +437,7 @@ def run_load(conn, root: Path, dates: Path, dry_run: bool) -> dict:
 
 MELON_SEARCH_URL = "https://www.melon.com/search/song/index.htm"
 MELON_DETAIL_URL = "https://www.melon.com/song/detail.htm"
+MELON_PAUSE = 6  # 2026-12-04에 1초 간격으로 약 465번 만에 406으로 막혀 느리게 바꿨다
 MELON_EMPTY_LIMIT = 30  # 결과 없음이 이만큼 이어지면 차단이거나 쪽 모양이 바뀐 것으로 보고 멈춘다
 MELON_COUNTRY_ORDER = "case country when 'KOR' then 0 when 'ENG' then 1 when 'JPN' then 2 else 3 end"
 
@@ -626,6 +627,7 @@ def main(argv: list[str] | None = None) -> int:
     m = sub.add_parser("melon-fetch", help="멜론에서 앨범 표지 주소를 찾아 파일에 쌓는다(이어 받기)")
     m.add_argument("--out", type=Path, default=Path("data/melon/results.jsonl"))
     m.add_argument("--limit", type=int)
+    m.add_argument("--pause", type=float, default=MELON_PAUSE, help="요청 사이 쉬는 초")
     ml = sub.add_parser("melon-load", help="멜론 결과로 비어 있는 album·melon_song_id를 채운다")
     ml.add_argument("--dry-run", action="store_true")
     ml.add_argument("--results", type=Path, default=Path("data/melon/results.jsonl"))
@@ -638,7 +640,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.mode == "melon-fetch":
             with connect() as conn:  # 이틀 걸리는 받기 동안 연결을 잡고 있지 않도록 읽고 바로 닫는다
                 targets = melon_targets(conn)
-            run_melon_fetch(TJ(pause=1, retry_waits=(30,), follow_redirects=True), targets, args.out, args.limit)
+            run_melon_fetch(TJ(pause=args.pause, retry_waits=(30,), follow_redirects=True), targets, args.out, args.limit)
         elif args.mode == "melon-load":
             with connect() as conn:
                 run_melon_load(conn, args.results, args.dry_run)

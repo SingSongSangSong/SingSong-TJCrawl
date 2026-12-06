@@ -83,7 +83,7 @@ TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:54329/postgres .venv/
 `song_info`의 비어 있는 `album`(그림 주소)과 `melon_song_id`를 멜론에서 찾아 채운다. 틀린 그림은 빈 그림보다 나쁘므로, 제목과 가수가 확실히 맞는 곡만 채우고 나머지는 비워 둔다. 이미 `melon_song_id`가 있는 곡은 건드리지 않고, 이미 `album`이 있는 곡의 `album`도 덮어쓰지 않는다.
 
 1. `python crawl.py melon-fetch --limit 200`으로 먼저 시험한다. `data/melon/results.jsonl`을 열어 찾은 곡과 그림이 맞는지 눈으로 본다.
-2. 문제가 없으면 `--limit` 없이 전체를 돌린다. 요청 사이 1초 이상이고, 이틀 남짓 걸린다.
+2. 문제가 없으면 `--limit` 없이 전체를 돌린다. 요청 사이 6초(`--pause`로 바꿈)라 2주쯤 걸린다. 1초 간격은 약 465번 만에 멜론이 406으로 막았다.
 3. `python crawl.py melon-load --dry-run`으로 요약을 본다. `to_fill`(채울 곡), `no_image`(그림 없이 번호만 채워질 곡), `not_found`, `not_searched`, `rejected`(받아 둔 결과가 지금 맞춤 규칙으로는 맞지 않아 채우지 않을 곡)를 확인한다. 맞춤 규칙을 고쳐도 다시 받을 필요 없이 `melon-load`가 저장된 결과를 새 규칙으로 다시 확인한다.
 4. `python crawl.py melon-load`로 채운다. 1,000곡마다 커밋하고, 다시 돌려도 이미 채운 곡은 건드리지 않는다.
 
