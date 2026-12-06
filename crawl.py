@@ -603,7 +603,7 @@ MELON_SEARCH_DDL = """CREATE TABLE IF NOT EXISTS melon_search (
   searched_at  timestamptz NOT NULL DEFAULT now()
 )"""
 MELON_BLOCK_KEY = "!blocked"
-MELON_JOB_LIMIT = 250  # 곡 상세 요청은 한도 밖이라 250검색+상세 약 220번 x 6초 = 약 2800초, Job 제한 3300초 안에 끝난다
+MELON_JOB_LIMIT = 450  # 검색+곡 쪽 요청을 합친 한도: 450번 x 6초 = 약 2700초, Job 제한 3300초 안에 끝난다
 _MELON_UPSERT = ("INSERT INTO melon_search (search_key, found, melon_song_id, album_id, image, rows, searched_at) "
                  "VALUES (%s, %s, %s, %s, %s, %s, now()) ON CONFLICT (search_key) DO UPDATE SET "
                  "found = EXCLUDED.found, melon_song_id = EXCLUDED.melon_song_id, album_id = EXCLUDED.album_id, "
@@ -616,9 +616,9 @@ def ensure_melon_search(conn) -> None:
 
 
 def run_melon_job(conn, http, today: date, limit: int = MELON_JOB_LIMIT) -> dict:
-    """멜론을 limit번까지 검색해 찾은 곡의 album·melon_song_id를 바로 채우고, 결과는 melon_search에 남긴다."""
+    """멜론 요청(검색+곡 쪽)을 limit번까지 보내 찾은 곡의 album·melon_song_id·장르·연도·가사를 채우고, 결과는 melon_search에 남긴다."""
     stat = dict.fromkeys(("groups", "searched", "found", "not_found", "rematched", "details", "skipped_empty",
-                          "stored", "updated"), 0)
+                          "stored", "updated", "meta"), 0)
     if conn.execute("SELECT 1 FROM melon_search WHERE search_key = %s AND (searched_at AT TIME ZONE 'Asia/Seoul')::date = %s",
                     (MELON_BLOCK_KEY, today)).fetchone():
         print("멜론이 막아서 내일까지 쉰다")
@@ -635,16 +635,15 @@ def run_melon_job(conn, http, today: date, limit: int = MELON_JOB_LIMIT) -> dict
     done = {r[0]: r for r in conn.execute(  # 이번 묶음 것만 읽는다: 표 전체(rows 포함)는 파드 메모리를 넘을 수 있다
         "SELECT search_key, found, melon_song_id, album_id, image, rows FROM melon_search WHERE search_key = ANY(%s)",
         (list(groups),))}
-    images = dict(conn.execute("SELECT album_id, image FROM melon_search "
-                               "WHERE found AND album_id IS NOT NULL AND image IS NOT NULL").fetchall())
     conn.commit()
+    pages: dict[str, MelonSong] = {}  # 이번 실행에서 받은 곡 쪽
     empty = 0
     for n, (key, (q, title, artist, ids)) in enumerate(groups.items(), 1):
         recorded = False
         try:
             old = done.get(key)
             if old is None:
-                if stat["searched"] >= limit:
+                if stat["searched"] + stat["details"] + 2 > limit:  # 검색 + 곡 쪽 두 번이 들어갈 자리가 없다
                     break
                 rows = parse_melon_search(http.request("GET", MELON_SEARCH_URL, params={"q": q}))[:5]
                 stat["searched"] += 1
@@ -667,13 +666,14 @@ def run_melon_job(conn, http, today: date, limit: int = MELON_JOB_LIMIT) -> dict
                 stat["rematched"] += 1
             image = None
             if hit:
-                image = images.get(hit.album_id) if hit.album_id else None
-                if image is None:
-                    image = parse_melon_detail(http.request("GET", MELON_DETAIL_URL, params={"songId": hit.song_id}))
+                if hit.song_id not in pages:
+                    pages[hit.song_id] = parse_melon_song(
+                        http.request("GET", MELON_DETAIL_URL, params={"songId": hit.song_id}))
                     stat["details"] += 1
-                    if image and hit.album_id:
-                        images[hit.album_id] = image
+                song = pages[hit.song_id]
+                image = song.image
                 stat["updated"] += _melon_fill(conn, ids, image, hit.song_id)
+                stat["meta"] += _melon_meta(conn, ids, hit.song_id, song)
             if old is None:
                 stat["found" if hit else "not_found"] += 1
             conn.execute(_MELON_UPSERT, (key, hit is not None, hit and hit.song_id, hit and hit.album_id, image,
@@ -705,6 +705,20 @@ def _melon_fill(conn, ids: list[int], image: str | None, melon_song_id: str) -> 
     with conn.cursor() as cur:
         cur.executemany("UPDATE song_info SET album = COALESCE(NULLIF(album, ''), %s, album), melon_song_id = %s "
                         "WHERE song_info_id = %s AND melon_song_id IS NULL", [(image, melon_song_id, i) for i in ids])
+        return cur.rowcount
+
+
+def _melon_meta(conn, ids: list[int], melon_song_id: str, song: MelonSong) -> int:
+    """빈 장르·연도를 채우고, raw_song_info 줄이 없는 곡엔 가사 줄을 넣는다. 넣은 줄 수. 커밋은 하지 않는다."""
+    genre = song.genre and song.genre[:100]
+    conn.execute("UPDATE song_info SET album = COALESCE(NULLIF(album, ''), %s, album), genre = COALESCE(genre, %s), "
+                 "year = COALESCE(year, %s) WHERE song_info_id = ANY(%s)", (song.image, genre, song.year, ids))
+    with conn.cursor() as cur:
+        cur.execute("INSERT INTO raw_song_info (song_number, song_name, artist_name, melon_song_id, album, genre, lyrics, "
+                    "year, song_info_id) SELECT s.song_number, s.song_name, s.artist_name, %s, %s, %s, %s, %s, s.song_info_id "
+                    "FROM song_info s WHERE s.song_info_id = ANY(%s) AND NOT EXISTS "
+                    "(SELECT 1 FROM raw_song_info r WHERE r.song_info_id = s.song_info_id)",
+                    (melon_song_id, song.image, song.genre, song.lyrics, song.released, ids))
         return cur.rowcount
 
 
@@ -770,7 +784,7 @@ def main(argv: list[str] | None = None) -> int:
     ml.add_argument("--dry-run", action="store_true")
     ml.add_argument("--results", type=Path, default=Path("data/melon/results.jsonl"))
     mj = sub.add_parser("melon", help="멜론을 한도만큼 검색해 곡을 바로 채운다(CronJob용)")
-    mj.add_argument("--limit", type=int, default=MELON_JOB_LIMIT, help="한 번에 검색할 최대 횟수")
+    mj.add_argument("--limit", type=int, default=MELON_JOB_LIMIT, help="한 번에 보낼 멜론 요청(검색+곡 쪽) 최대 횟수")
     mj.add_argument("--pause", type=float, default=MELON_PAUSE, help="요청 사이 쉬는 초")
     sub.add_parser("new", help="지난달 신곡을 넣는다")
     sub.add_parser("chart", help="주간 TOP100을 tj_score에 반영한다")

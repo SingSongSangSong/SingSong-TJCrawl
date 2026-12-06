@@ -92,13 +92,41 @@ def test_rematch_stored_rows_without_search(conn):
     assert stored(conn)["가시\t버즈"][:2] == (True, "732519")
 
 
-def test_limit_counts_searches(conn):
+def raw(conn):
+    return {r[0]: r[1:] for r in conn.execute(
+        "select song_info_id, melon_song_id, genre, year, lyrics from raw_song_info")}
+
+
+def meta(conn):
+    return {r[0]: r[1:] for r in conn.execute("select song_info_id, genre, year from song_info")}
+
+
+def test_found_song_gets_genre_year_and_raw_lyrics(conn):
+    seed(conn)
+    s = crawl.run_melon_job(conn, Fake(searches={"가시 버즈": "search"}), TODAY)
+    assert s["meta"] == 2 and s["details"] == 1
+    assert meta(conn)[1] == meta(conn)[2] == ("록/메탈, 발라드", 2003) and meta(conn)[3] == (None, None)
+    assert raw(conn)[1] == ("732519", "록/메탈, 발라드", "2003.05.24", "가짜 첫 줄\n가짜 둘째 줄") and 3 not in raw(conn)
+
+
+def test_existing_genre_year_and_raw_row_are_kept(conn):
     table(conn)
-    for i in range(5):
-        add(conn, i + 1, f"곡{i}", "가수")
+    add(conn, 1, "가시", "버즈")
+    conn.execute("update song_info set genre = '옛장르', year = 1999 where song_info_id = 1")
+    conn.execute("insert into raw_song_info (song_number, song_name, artist_name, lyrics, song_info_id) values (1, '가시', '버즈', '옛가사', 1)")
+    crawl.run_melon_job(conn, Fake(searches={"가시 버즈": "search"}), TODAY)
+    assert meta(conn)[1] == ("옛장르", 1999)
+    assert conn.execute("select count(*), max(lyrics) from raw_song_info").fetchone() == (1, "옛가사")
+
+
+def test_limit_counts_all_melon_requests(conn):
+    seed(conn)  # 가시 묶음(찾음 → 검색 + 곡 쪽), 없는곡 묶음(못 찾음)
+    http = Fake(searches={"가시 버즈": "search"})
+    s = crawl.run_melon_job(conn, http, TODAY, limit=3)
+    assert len(http.calls) == 2 and s["searched"] == 1  # 남은 한도 1 → 다음 검색은 안 한다
     http = Fake()
-    assert crawl.run_melon_job(conn, http, TODAY, limit=2)["searched"] == 2
-    assert http.count(crawl.MELON_SEARCH_URL) == 2
+    crawl.run_melon_job(conn, http, TODAY, limit=3)
+    assert http.count(crawl.MELON_SEARCH_URL) == 1  # 이제 한도 3 안에서 없는곡 검색
 
 
 def test_never_overwrites_existing_album(conn):
@@ -175,4 +203,4 @@ def test_cli_melon_parses_limit(monkeypatch):
     http = seen.pop("http")
     assert (http.pause, http.retry_waits, http.follow_redirects) == (6, (30,), True)
     assert seen == {"ensured": "C", "today": crawl.datetime.now(crawl.KST).date(), "limit": 5}
-    assert crawl.main(["melon"]) == 0 and seen["limit"] == 250
+    assert crawl.main(["melon"]) == 0 and seen["limit"] == 450
