@@ -285,13 +285,15 @@ def parse_melon_song(html: str) -> MelonSong:
     # 쪽 아래쪽 플레이리스트 div.meta와 섞이지 않게 section_info 안에서만
     info = {_squash(dt.get_text()): _squash(dd.get_text()) or None
             for dt in soup.select("div.section_info div.meta dl.list dt") if (dd := dt.find_next_sibling("dd"))}
+    info = {k: v and v.replace("\x00", "") or None for k, v in info.items()}
     released = info.get("발매일")
     year = int(released[:4]) if released and released[:4].isdecimal() and 1900 <= int(released[:4]) <= 2100 else None
     lyric = soup.select_one("#d_video_summary")
     for br in lyric.find_all("br") if lyric else []:
         br.replace_with("\n")
     lines = [ln.strip() for ln in lyric.get_text().split("\n")] if lyric else []  # get_text는 HTML 주석을 뺀다
-    return MelonSong(url if ok else None, info.get("장르"), released, year, "\n".join(ln for ln in lines if ln) or None)
+    text = "\n".join(ln for ln in lines if ln).replace("\x00", "") or None  # psycopg는 NUL을 받지 않는다
+    return MelonSong(url if ok else None, info.get("장르"), released, year, text)
 
 
 def parse_melon_detail(html: str) -> str | None:
@@ -603,6 +605,7 @@ MELON_SEARCH_DDL = """CREATE TABLE IF NOT EXISTS melon_search (
   searched_at  timestamptz NOT NULL DEFAULT now()
 )"""
 MELON_BLOCK_KEY = "!blocked"
+MELON_DETAIL_FAIL_LIMIT = 5  # 2024년에 지워진 멜론 id 하나가 한 시간을 멈추게 하지 않되, 쪽 모양이 바뀌면 5곡 안에 멈춘다
 MELON_JOB_LIMIT = 450  # 검색+곡 쪽 요청을 합친 한도: 450번 x 6초 = 약 2700초, Job 제한 3300초 안에 끝난다
 _MELON_UPSERT = ("INSERT INTO melon_search (search_key, found, melon_song_id, album_id, image, rows, searched_at) "
                  "VALUES (%s, %s, %s, %s, %s, %s, now()) ON CONFLICT (search_key) DO UPDATE SET "
@@ -627,7 +630,7 @@ def melon_detail_targets(conn) -> list[tuple[str, list[int]]]:
 def run_melon_job(conn, http, today: date, limit: int = MELON_JOB_LIMIT) -> dict:
     """멜론 요청(검색+곡 쪽)을 limit번까지 보내 찾은 곡의 album·melon_song_id·장르·연도·가사를 채우고, 결과는 melon_search에 남긴다."""
     stat = dict.fromkeys(("groups", "searched", "found", "not_found", "rematched", "details", "skipped_empty",
-                          "stored", "updated", "meta"), 0)
+                          "stored", "updated", "meta", "detail_failed"), 0)
     if conn.execute("SELECT 1 FROM melon_search WHERE search_key = %s AND (searched_at AT TIME ZONE 'Asia/Seoul')::date = %s",
                     (MELON_BLOCK_KEY, today)).fetchone():
         print("멜론이 막아서 내일까지 쉰다")
@@ -636,6 +639,7 @@ def run_melon_job(conn, http, today: date, limit: int = MELON_JOB_LIMIT) -> dict
     pages: dict[str, MelonSong] = {}  # 이번 실행에서 받은 곡 쪽
     queue = melon_detail_targets(conn)
     conn.commit()
+    fails = 0
     for sid, ids in queue:  # 이미 찾은 곡은 검색 없이 곡 쪽만 받는다
         if stat["searched"] + stat["details"] + 1 > limit:
             break
@@ -644,6 +648,7 @@ def run_melon_job(conn, http, today: date, limit: int = MELON_JOB_LIMIT) -> dict
             stat["details"] += 1
             stat["meta"] += _melon_meta(conn, ids, sid, pages[sid])
             conn.commit()
+            fails = 0
         except Blocked:
             conn.rollback()
             conn.execute(_MELON_UPSERT, (MELON_BLOCK_KEY, False, None, None, None, Jsonb([])))
@@ -654,8 +659,11 @@ def run_melon_job(conn, http, today: date, limit: int = MELON_JOB_LIMIT) -> dict
             conn.rollback()
             _melon_meta(conn, ids, sid, MelonSong(None, None, None, None, None))
             conn.commit()
-            print(f"멈춘 곡: melon_song_id={sid}")
-            raise
+            stat["detail_failed"] += 1
+            fails += 1
+            print(f"건너뛴 곡: melon_song_id={sid}")
+            if fails >= MELON_DETAIL_FAIL_LIMIT:
+                raise CrawlError(f"곡 쪽이 {MELON_DETAIL_FAIL_LIMIT}곡 연달아 실패했다: 쪽 모양이 바뀌었을 수 있다")
     groups: dict[str, tuple[str, str, str, list[int]]] = {}  # 키 → (검색어, 제목, 가수, song_info_id들)
     for song_id, title, artist in melon_targets(conn):
         q = melon_query(title, artist)

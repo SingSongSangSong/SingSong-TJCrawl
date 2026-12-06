@@ -130,3 +130,10 @@ def test_parse_search_fails_when_no_row_readable_or_no_rows():
         crawl.parse_melon_search(_page(bad))
     with pytest.raises(crawl.CrawlError):
         crawl.parse_melon_search(_page())
+
+
+def test_parse_song_strips_nul():
+    html = ('<meta property="og:title" content="a - b"/><div class="section_info"><div class="meta"><dl class="list">'
+            '<dt>장르</dt><dd>록\x00</dd></dl></div></div><div id="d_video_summary">가\x00짜</div>')
+    s = crawl.parse_melon_song(html)
+    assert "\x00" not in (s.genre + s.lyrics) and s.genre == "록" and s.lyrics == "가짜"

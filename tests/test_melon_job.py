@@ -238,19 +238,59 @@ def test_detail_only_runs_before_searches_and_counts_toward_limit(conn):
     assert [u for u, _ in http.calls] == [crawl.MELON_DETAIL_URL]  # 남은 한도 1 → 검색 안 함
 
 
+class Broken(Fake):
+    """songId가 bad에 들어 있으면 곡 쪽이 아닌 HTML을 돌려준다."""
+
+    def __init__(self, bad):
+        super().__init__()
+        self.bad = bad
+
+    def request(self, method, url, params=None, **kw):
+        if params.get("songId") in self.bad:
+            self.calls.append((url, params))
+            return "<html>점검 중</html>"
+        return super().request(method, url, params, **kw)
+
+
 def test_detail_only_crawl_error_is_recorded_and_skipped(conn):
     table(conn)
     add(conn, 1, "가시", "버즈", song_id="732519")
-
-    class Broken(Fake):
-        def request(self, method, url, params=None, **kw):
-            self.calls.append((url, params))
-            return "<html>점검 중</html>"
-
-    with pytest.raises(crawl.CrawlError):
-        crawl.run_melon_job(conn, Broken(), TODAY)
+    s = crawl.run_melon_job(conn, Broken({"732519"}), TODAY)
+    assert s["detail_failed"] == 1
     conn.rollback()
     assert raw(conn)[1] == ("732519", None, None, None)
     http = Fake()
     crawl.run_melon_job(conn, http, TODAY)
     assert http.count(crawl.MELON_DETAIL_URL) == 0
+
+
+def test_detail_only_five_failures_in_a_row_stop_the_job(conn):
+    table(conn)
+    ids = [str(100 + i) for i in range(5)]
+    for i, sid in enumerate(ids, 1):
+        add(conn, i, f"곡{i}", "버즈", song_id=sid)
+    with pytest.raises(crawl.CrawlError):
+        crawl.run_melon_job(conn, Broken(set(ids)), TODAY)
+    conn.rollback()
+    assert len(raw(conn)) == 5 and all(v[1:] == (None, None, None) for v in raw(conn).values())
+
+
+def test_detail_only_one_failure_does_not_stop_next_song(conn):
+    table(conn)
+    add(conn, 1, "곡1", "버즈", song_id="100")
+    add(conn, 2, "가시", "버즈", song_id="732519")
+    s = crawl.run_melon_job(conn, Broken({"100"}), TODAY)
+    assert s["detail_failed"] == 1 and s["meta"] == 1
+    assert raw(conn)[1] == ("100", None, None, None) and meta(conn)[2] == ("록/메탈, 발라드", 2003)
+
+
+def test_detail_only_block_is_recorded_and_same_day_run_sends_nothing(conn):
+    table(conn)
+    add(conn, 1, "가시", "버즈", song_id="732519")
+    with pytest.raises(crawl.Blocked):
+        crawl.run_melon_job(conn, BlockedHttp(), TODAY)
+    conn.rollback()
+    assert stored(conn)[crawl.MELON_BLOCK_KEY][0] is False and raw(conn) == {}
+    http = Fake()
+    crawl.run_melon_job(conn, http, crawl.datetime.now(crawl.KST).date())
+    assert http.calls == []
