@@ -144,6 +144,18 @@ def test_thirty_empty_searches_in_a_row_stop(conn):
     assert len(stored(conn)) >= 29
 
 
+def test_crawl_error_group_is_recorded_and_skipped_next_run(conn):
+    seed(conn)
+    http = Fake(searches={"가시 버즈": "<html>점검 중</html>", "없는곡 버즈": "search"})
+    with pytest.raises(crawl.CrawlError):
+        crawl.run_melon_job(conn, http, TODAY)
+    conn.rollback()
+    assert stored(conn)["가시\t버즈"][0] is False and stored(conn)["가시\t버즈"][4] == []
+    http2 = Fake()
+    crawl.run_melon_job(conn, http2, TODAY)
+    assert [p["q"] for u, p in http2.calls if u == crawl.MELON_SEARCH_URL] == ["없는곡 버즈"]
+
+
 def test_ensure_melon_search_is_idempotent(conn):
     try:
         crawl.ensure_melon_search(conn)

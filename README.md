@@ -94,4 +94,5 @@ TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:54329/postgres .venv/
 - 멈출 때 `멈춘 묶음: …`으로 어느 묶음에서 멈췄는지 찍는다. 검색이 실제로 결과 없음 30번(`MELON_EMPTY_LIMIT`)을 연달아 받아도 차단이거나 쪽 모양이 바뀐 것으로 보고 멈춘다.
 - 어떻게 해도 매번 실패하는 묶음은 결과 파일 끝에 `{"key": "<키>", "found": false, "rows": []}` 한 줄을 덧붙여 건너뛸 수 있다.
 - `melon`은 같은 일을 클러스터 CronJob이 매시간 한도(`--limit`)만큼 한다. 검색 기록은 DB의 `melon_search` 표에 있고, 맥에서 `melon-fetch`와 동시에 돌리지 않는다. 멜론이 막으면(403·406·429) 그날은 더 보내지 않고 실패로 끝낸다.
+- `melon`에서 한 묶음이 계속 실패하면 그 줄을 남겨 다음 실행부터 건너뛴다(오류로 끝나면 자동으로 남는다). 손으로 건너뛰려면 `insert into melon_search(search_key, found) values ('<제목키>\t<가수키>', false) on conflict (search_key) do update set found=false, rows='[]'`, 건너뛴 묶음을 다시 시도하려면 그 줄을 지운다.
 - 필요한 환경변수는 위의 `DB_*`와 같다. 두 명령 모두 DB 연결이 필요하다(`melon-fetch`는 대상 곡을 읽기만 한다).

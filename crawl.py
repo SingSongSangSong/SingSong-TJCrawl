@@ -610,11 +610,15 @@ def run_melon_job(conn, http, today: date, limit: int = MELON_JOB_LIMIT) -> dict
         else:
             groups.setdefault(f"{melon_key(title)}\t{melon_key(artist)}", (q, title, artist, []))[3].append(song_id)
     stat["groups"] = len(groups)
-    done = {r[0]: r for r in conn.execute("SELECT search_key, found, melon_song_id, album_id, image, rows FROM melon_search")}
-    images = {r[3]: r[4] for r in done.values() if r[1] and r[3] and r[4]}
+    done = {r[0]: r for r in conn.execute(  # 이번 묶음 것만 읽는다: 표 전체(rows 포함)는 파드 메모리를 넘을 수 있다
+        "SELECT search_key, found, melon_song_id, album_id, image, rows FROM melon_search WHERE search_key = ANY(%s)",
+        (list(groups),))}
+    images = dict(conn.execute("SELECT album_id, image FROM melon_search "
+                               "WHERE found AND album_id IS NOT NULL AND image IS NOT NULL").fetchall())
     conn.commit()
     empty = 0
     for n, (key, (q, title, artist, ids)) in enumerate(groups.items(), 1):
+        recorded = False
         try:
             old = done.get(key)
             if old is None:
@@ -653,6 +657,7 @@ def run_melon_job(conn, http, today: date, limit: int = MELON_JOB_LIMIT) -> dict
             conn.execute(_MELON_UPSERT, (key, hit is not None, hit and hit.song_id, hit and hit.album_id, image,
                                          Jsonb([list(r) for r in rows])))
             conn.commit()
+            recorded = True
             if empty >= MELON_EMPTY_LIMIT:
                 raise CrawlError(f"검색 결과 없음이 {MELON_EMPTY_LIMIT}번 이어졌다: 차단이거나 쪽 모양이 바뀌었을 수 있다")
             if n % 100 == 0:
@@ -664,6 +669,10 @@ def run_melon_job(conn, http, today: date, limit: int = MELON_JOB_LIMIT) -> dict
             print(f"멈춘 묶음: {key!r} q={q!r} (멜론이 막음)")
             raise
         except CrawlError:
+            if not recorded:  # 이 묶음만 계속 실패해 매시간 같은 곳에서 멈추지 않도록 건너뛸 줄을 남긴다
+                conn.rollback()
+                conn.execute(_MELON_UPSERT, (key, False, None, None, None, Jsonb([])))
+                conn.commit()
             print(f"멈춘 묶음: {key!r} q={q!r}")
             raise
     print(", ".join(f"{k} {v}" for k, v in stat.items()))
