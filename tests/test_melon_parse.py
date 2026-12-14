@@ -137,3 +137,40 @@ def test_parse_song_strips_nul():
             '<dt>장르</dt><dd>록\x00</dd></dl></div></div><div id="d_video_summary">가\x00짜</div>')
     s = crawl.parse_melon_song(html)
     assert "\x00" not in (s.genre + s.lyrics) and s.genre == "록" and s.lyrics == "가짜"
+
+
+@pytest.mark.parametrize("a, ma, same", [
+    ("피원하모니(P1Harmony)", "P1Harmony", True),           # TJ 괄호 안 별칭
+    ("서리(Seori)(Feat.기리보이)", "Seori", True),
+    ("에스파(aespa)(Feat.Ty Dolla $ign)", "aespa, Ty Dolla $ign", True),
+    ("크러쉬(Feat.IU)", "IU", False),                        # 객원은 별칭이 아니다
+    ("빅나티(서동현)(Prod.그루비룸)", "그루비룸", False),
+])
+def test_same_song_uses_tj_bracket_alias(a, ma, same):
+    assert crawl.same_song("노래", a, "노래", ma) is same
+
+
+def R(title, artist, sid="1"):
+    return crawl.MelonRow(sid, title, artist, "9")
+
+
+def test_learn_aliases_needs_three_songs_and_skips_generic():
+    items = [(f"곡{i}", "IU", [R(f"곡{i}", "아이유")]) for i in range(3)]
+    items += [(f"둘{i}", "세븐", [R(f"둘{i}", "SE7EN")]) for i in range(2)]          # 두 곡뿐
+    items += [(f"동{i}", "동요", [R(f"동{i}", "김봉학")]) for i in range(3)]          # 뭉뚱그린 가수
+    items += [(f"학{i}", "3학년", [R(f"학{i}", "Dr. Cantabile")]) for i in range(3)]
+    items += [(f"오{i}", "김선아", [R(f"오{i}", "Various Artists")]) for i in range(3)]
+    items += [(f"반{i}", "CCR", [R(f"반{i}", "Hit Tunes Karaoke")]) for i in range(3)]
+    items += [(f"다{i}", "박효신", [R(f"다른{i}", "아무개")]) for i in range(3)]        # 제목이 다르면 안 센다
+    assert crawl.learn_aliases(items) == {("iu", "아이유")}
+
+
+def test_pick_uses_learned_alias_only_on_same_title():
+    rows = [R("다른 곡", "아이유", "1"), R("이 별로부터", "아이유", "2")]
+    assert crawl.pick("이 별로부터", "IU", rows) is None
+    assert crawl.pick("이 별로부터", "IU", rows, {("iu", "아이유")}).song_id == "2"
+    assert crawl.pick("없는 곡", "IU", rows, {("iu", "아이유")}) is None
+
+
+def test_same_hangul_bracket_is_group_not_alias():
+    assert crawl.same_song("노래", "태연(소녀시대)", "노래", "소녀시대") is False

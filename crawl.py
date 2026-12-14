@@ -219,7 +219,39 @@ def same_song(title: str, artist: str, m_title: str, m_artist: str) -> bool:
     # 이름별로 나눠, TJ 쪽 이름이 전부 멜론 쪽에 있으면 같은 가수 (순서 무관, 멜론이 객원을 더 적는 건 허용).
     # 반대 방향은 안 본다: "Earth, Wind & Fire"를 쪼갠 "Fire"가 맞는 줄로 보이면 안 된다
     na, nb = _artist_names(artist), _artist_names(m_artist, aliases=True)
-    return bool(na) and all(any(x & y for y in nb) for x in na)
+    if na and all(any(x & y for y in nb) for x in na):
+        return True
+    # TJ 쪽 괄호 안 별칭("피원하모니(P1Harmony)")으로도 본다. 객원·프로듀서 괄호는 별칭이 아니다
+    return any(same_song(title, al, m_title, m_artist) for al in _tj_aliases(artist))
+
+
+def _tj_aliases(artist: str) -> list[str]:
+    """괄호 안이 바깥 이름의 다른 글자 표기일 때만 별칭: "피원하모니(P1Harmony)"는 맞고,
+    "태연(소녀시대)"처럼 같은 한글이면 소속 그룹일 수 있어 뺀다."""
+    text = unicodedata.normalize("NFKC", artist)
+    hangul = lambda t: bool(re.search(r"[가-힣]", t))
+    outside = _strip_paren(text)
+    return [p for p in re.findall(r"\(([^()]*)\)", text)
+            if not re.match(r"(?i)\s*(feat|prod|with)\b", p) and hangul(p) != hangul(outside)]
+
+
+_GENERIC_ARTIST = re.compile(r"(동요|주제가|가곡|민요|찬송가|캐롤|\d+학년)")
+
+
+def learn_aliases(items, min_songs: int = 3) -> set[tuple[str, str]]:
+    """못 찾은 곡의 멜론 후보에서 제목은 같고 가수 글자만 다른 짝(IU ↔ 아이유)을 모은다.
+    다른 제목 min_songs곡 이상에서 같은 짝이 나와야 별칭으로 본다(한두 곡은 다른 가수의 리메이크일 수 있다).
+    items: (TJ 제목, TJ 가수, 멜론 후보 줄들)"""
+    seen: dict[tuple[str, str], set[str]] = {}
+    for title, artist, rows in items:
+        tk, ak = melon_key(title), melon_key(artist)
+        if not tk or not ak or _GENERIC_ARTIST.fullmatch(ak):
+            continue
+        for r in rows[:5]:
+            mk = melon_key(r.artist)
+            if melon_key(r.title) == tk and mk and "variousartists" not in mk and "karaoke" not in mk:
+                seen.setdefault((ak, mk), set()).add(tk)
+    return {pair for pair, titles in seen.items() if len(titles) >= min_songs}
 
 
 class MelonRow(NamedTuple):
@@ -301,8 +333,10 @@ def parse_melon_detail(html: str) -> str | None:
     return parse_melon_song(html).image
 
 
-def pick(title: str, artist: str, rows: list[MelonRow]) -> MelonRow | None:
-    return next((r for r in rows[:5] if same_song(title, artist, r.title, r.artist)), None)
+def pick(title: str, artist: str, rows: list[MelonRow], aliases: set[tuple[str, str]] = frozenset()) -> MelonRow | None:
+    tk, ak = melon_key(title), melon_key(artist)
+    return next((r for r in rows[:5] if same_song(title, artist, r.title, r.artist)
+                 or (tk and tk == melon_key(r.title) and (ak, melon_key(r.artist)) in aliases)), None)
 
 
 # ── DB ────────────────────────────────────────────────────
@@ -605,6 +639,7 @@ MELON_SEARCH_DDL = """CREATE TABLE IF NOT EXISTS melon_search (
   searched_at  timestamptz NOT NULL DEFAULT now()
 )"""
 MELON_BLOCK_KEY = "!blocked"
+MELON_RETRY_SUFFIX = "\tt"  # 제목만으로 다시 찾은 결과의 search_key 꼬리
 MELON_DETAIL_FAIL_LIMIT = 5  # 2024년에 지워진 멜론 id 하나가 한 시간을 멈추게 하지 않되, 쪽 모양이 바뀌면 5곡 안에 멈춘다
 MELON_JOB_LIMIT = 450  # 검색+곡 쪽 요청을 합친 한도: 450번 x 6초 = 약 2700초, Job 제한 3300초 안에 끝난다
 _MELON_UPSERT = ("INSERT INTO melon_search (search_key, found, melon_song_id, album_id, image, rows, searched_at) "
@@ -630,7 +665,7 @@ def melon_detail_targets(conn) -> list[tuple[str, list[int]]]:
 def run_melon_job(conn, http, today: date, limit: int = MELON_JOB_LIMIT) -> dict:
     """멜론 요청(검색+곡 쪽)을 limit번까지 보내 찾은 곡의 album·melon_song_id·장르·연도·가사를 채우고, 결과는 melon_search에 남긴다."""
     stat = dict.fromkeys(("groups", "searched", "found", "not_found", "rematched", "details", "skipped_empty",
-                          "stored", "updated", "meta", "detail_failed"), 0)
+                          "stored", "updated", "meta", "detail_failed", "retried", "retry_found"), 0)
     if conn.execute("SELECT 1 FROM melon_search WHERE search_key = %s AND (searched_at AT TIME ZONE 'Asia/Seoul')::date = %s",
                     (MELON_BLOCK_KEY, today)).fetchone():
         print("멜론이 막아서 내일까지 쉰다")
@@ -641,7 +676,7 @@ def run_melon_job(conn, http, today: date, limit: int = MELON_JOB_LIMIT) -> dict
     conn.commit()
     fails = 0
     for sid, ids in queue:  # 이미 찾은 곡은 검색 없이 곡 쪽만 받는다
-        if stat["searched"] + stat["details"] + 1 > limit:
+        if stat["details"] + 1 > limit:
             break
         try:
             html = http.request("GET", MELON_DETAIL_URL, params={"songId": sid})
@@ -677,16 +712,24 @@ def run_melon_job(conn, http, today: date, limit: int = MELON_JOB_LIMIT) -> dict
         "SELECT search_key, found, melon_song_id, album_id, image, rows FROM melon_search WHERE search_key = ANY(%s)",
         (list(groups),))}
     conn.commit()
+    # 못 찾은 묶음의 후보 줄에서 배운 가수 별칭(IU ↔ 아이유). 요청 없이 다시 맞춰 본다
+    aliases = learn_aliases((groups[k][1], groups[k][2], [MelonRow(*r) for r in v[5]])
+                            for k, v in done.items() if v[1] is False and v[5])
+    used = lambda: stat["searched"] + stat["retried"] + stat["details"]
     empty = 0
-    for n, (key, (q, title, artist, ids)) in enumerate(groups.items(), 1):
+    hits: set[str] = set()  # 이번 실행에 찾은 묶음
+    missed: set[str] = set()  # 처음 검색에서 못 찾은 묶음(전에 못 찾은 것 + 이번에 못 찾은 것)
+
+    def handle(key, q, title, artist, ids, old, counter, base) -> bool:
+        """한 묶음을 검색(old가 없을 때)하거나 남은 후보 줄로 다시 맞춘다. 요청 한도가 차면 False."""
+        nonlocal empty
         recorded = False
         try:
-            old = done.get(key)
             if old is None:
-                if stat["searched"] + stat["details"] + 2 > limit:  # 검색 + 곡 쪽 두 번이 들어갈 자리가 없다
-                    break
+                if used() + 2 > limit:  # 검색 + 곡 쪽 두 번이 들어갈 자리가 없다
+                    return False
                 rows = parse_melon_search(http.request("GET", MELON_SEARCH_URL, params={"q": q}))[:5]
-                stat["searched"] += 1
+                stat[counter] += 1
                 empty = 0 if rows else empty + 1
             elif old[1] is False and old[5]:
                 rows = [MelonRow(*r) for r in old[5]]
@@ -696,15 +739,15 @@ def run_melon_job(conn, http, today: date, limit: int = MELON_JOB_LIMIT) -> dict
                     stat["stored"] += 1
                     stat["updated"] += _melon_fill(conn, ids, old[4], hit.song_id)
                     conn.commit()
-                continue
+                return True
             else:
-                continue
-            hit = pick(title, artist, rows)
+                return True
+            hit = pick(title, artist, rows, aliases)
             if old is not None:
                 if hit is None:
-                    continue
-                if hit.song_id not in pages and stat["searched"] + stat["details"] + 1 > limit:
-                    break  # 다시 맞춤 길은 요청 자리를 미리 잡지 않았다: 기록하지 않아 다음 실행이 다시 맞춘다
+                    return True
+                if hit.song_id not in pages and used() + 1 > limit:
+                    return False  # 다시 맞춤 길은 요청 자리를 미리 잡지 않았다: 기록하지 않아 다음 실행이 다시 맞춘다
                 stat["rematched"] += 1
             image = None
             if hit:
@@ -716,16 +759,18 @@ def run_melon_job(conn, http, today: date, limit: int = MELON_JOB_LIMIT) -> dict
                 image = song.image
                 stat["updated"] += _melon_fill(conn, ids, image, hit.song_id)
                 stat["meta"] += _melon_meta(conn, ids, hit.song_id, song)
-            if old is None:
+            if old is None and counter == "searched":
                 stat["found" if hit else "not_found"] += 1
+            elif old is None and hit:
+                stat["retry_found"] += 1
             conn.execute(_MELON_UPSERT, (key, hit is not None, hit and hit.song_id, hit and hit.album_id, image,
                                          Jsonb([list(r) for r in rows])))
             conn.commit()
             recorded = True
+            (hits if hit else missed).add(base)
             if empty >= MELON_EMPTY_LIMIT:
                 raise CrawlError(f"검색 결과 없음이 {MELON_EMPTY_LIMIT}번 이어졌다: 차단이거나 쪽 모양이 바뀌었을 수 있다")
-            if n % 100 == 0:
-                print(f"{n}/{len(groups)}묶음 확인, 검색 {stat['searched']}회")
+            return True
         except Blocked:
             conn.rollback()
             conn.execute(_MELON_UPSERT, (MELON_BLOCK_KEY, False, None, None, None, Jsonb([])))
@@ -739,6 +784,25 @@ def run_melon_job(conn, http, today: date, limit: int = MELON_JOB_LIMIT) -> dict
                 conn.commit()
             print(f"멈춘 묶음: {key!r} q={q!r}")
             raise
+
+    for n, (key, (q, title, artist, ids)) in enumerate(groups.items(), 1):
+        if not handle(key, q, title, artist, ids, done.get(key), "searched", key):
+            break
+        if n % 100 == 0:
+            print(f"{n}/{len(groups)}묶음 확인, 검색 {stat['searched']}회")
+    else:
+        # 처음 검색을 다 돈 뒤에만: 못 찾은 묶음을 제목만으로 한 번 더 찾는다(가수 표기가 달라 검색이 빗나간 곡)
+        missed |= {k for k, v in done.items() if v[1] is False}
+        keys = [k for k in groups if k in missed and k not in hits]
+        retried = {r[0]: r for r in conn.execute(
+            "SELECT search_key, found, melon_song_id, album_id, image, rows FROM melon_search WHERE search_key = ANY(%s)",
+            ([k + MELON_RETRY_SUFFIX for k in keys],))}
+        conn.commit()
+        for key in keys:
+            _, title, artist, ids = groups[key]
+            rk = key + MELON_RETRY_SUFFIX
+            if not handle(rk, melon_query(title, ""), title, artist, ids, retried.get(rk), "retried", key):
+                break
     print(", ".join(f"{k} {v}" for k, v in stat.items()))
     return stat
 

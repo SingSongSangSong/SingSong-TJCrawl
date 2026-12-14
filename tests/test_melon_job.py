@@ -65,9 +65,11 @@ def test_song_update_rolls_back_when_record_write_fails(conn):
 def test_not_found_group_is_not_searched_again(conn):
     seed(conn)
     http = Fake()
-    assert crawl.run_melon_job(conn, http, TODAY)["searched"] == 2
-    assert crawl.run_melon_job(conn, http, TODAY)["searched"] == 0
-    assert http.count(crawl.MELON_SEARCH_URL) == 2
+    s = crawl.run_melon_job(conn, http, TODAY)
+    assert (s["searched"], s["retried"]) == (2, 2)  # 처음 검색 둘 + 제목만 검색 둘
+    s = crawl.run_melon_job(conn, http, TODAY)
+    assert (s["searched"], s["retried"]) == (0, 0)
+    assert http.count(crawl.MELON_SEARCH_URL) == 4
 
 
 def test_stored_found_group_fills_new_song_without_request(conn):
@@ -126,7 +128,7 @@ def test_limit_counts_all_melon_requests(conn):
     assert len(http.calls) == 2 and s["searched"] == 1  # 남은 한도 1 → 다음 검색은 안 한다
     http = Fake()
     crawl.run_melon_job(conn, http, TODAY, limit=3)
-    assert http.count(crawl.MELON_SEARCH_URL) == 1  # 이제 한도 3 안에서 없는곡 검색
+    assert http.count(crawl.MELON_SEARCH_URL) == 2  # 이제 한도 3 안에서 없는곡 검색 + 제목만 검색
 
 
 def test_rematch_song_page_requests_respect_limit(conn):
@@ -171,8 +173,7 @@ def test_yesterdays_block_does_not_stop_today(conn):
     conn.execute("insert into melon_search (search_key, found, searched_at) values (%s, false, now() - interval '1 day')",
                  (crawl.MELON_BLOCK_KEY,))
     http = Fake()
-    crawl.run_melon_job(conn, http, crawl.datetime.now(crawl.KST).date())
-    assert http.count(crawl.MELON_SEARCH_URL) == 2
+    assert crawl.run_melon_job(conn, http, crawl.datetime.now(crawl.KST).date())["searched"] == 2
 
 
 def test_thirty_empty_searches_in_a_row_stop(conn):
@@ -193,7 +194,8 @@ def test_crawl_error_group_is_recorded_and_skipped_next_run(conn):
     assert stored(conn)["가시\t버즈"][0] is False and stored(conn)["가시\t버즈"][4] == []
     http2 = Fake()
     crawl.run_melon_job(conn, http2, TODAY)
-    assert [p["q"] for u, p in http2.calls if u == crawl.MELON_SEARCH_URL] == ["없는곡 버즈"]
+    qs = [p["q"] for u, p in http2.calls if u == crawl.MELON_SEARCH_URL]
+    assert qs[0] == "없는곡 버즈" and "가시 버즈" not in qs  # 실패로 적힌 묶음은 같은 검색을 다시 하지 않는다
 
 
 def test_ensure_melon_search_is_idempotent(conn):
@@ -306,3 +308,35 @@ def test_detail_only_failed_requests_count_toward_limit(conn):
     http = Broken({f"100{i}" for i in range(1, 7)})
     crawl.run_melon_job(conn, http, TODAY, limit=4)
     assert len(http.calls) <= 4
+
+
+def test_learned_alias_rematches_stored_rows_without_search(conn):
+    table(conn)
+    for i in range(3):
+        conn.execute("insert into melon_search (search_key, found, rows) values (%s, false, %s)",
+                     (f"곡{i}\tiu", f'[["{700 + i}","곡{i}","아이유","9"]]'))
+        add(conn, i + 1, f"곡{i}", "IU")
+    http = Fake()
+    s = crawl.run_melon_job(conn, http, TODAY)
+    assert http.count(crawl.MELON_SEARCH_URL) == 0 and s["rematched"] == 3
+    assert [songs(conn)[i][0] for i in (1, 2, 3)] == ["700", "701", "702"]
+
+
+def test_missed_group_gets_one_title_only_search(conn):
+    table(conn)
+    conn.execute("insert into melon_search (search_key, found, rows) values ('가시\tbuzz', false, '[]')")
+    add(conn, 1, "가시", "Buzz(버즈)")
+    http = Fake(searches={"가시": "search"})
+    s = crawl.run_melon_job(conn, http, TODAY)
+    assert http.calls[0] == (crawl.MELON_SEARCH_URL, {"q": "가시"}) and s["retried"] == 1 and s["searched"] == 0
+    assert songs(conn)[1][0] == "732519"
+    assert stored(conn)["가시\tbuzz\tt"][:2] == (True, "732519")
+    assert crawl.run_melon_job(conn, Fake(), TODAY)["retried"] == 0
+
+
+def test_title_only_searches_come_after_first_pass(conn):
+    seed(conn)
+    http = Fake()
+    crawl.run_melon_job(conn, http, TODAY)
+    assert [p["q"] for u, p in http.calls if u == crawl.MELON_SEARCH_URL] == ["가시 버즈", "없는곡 버즈", "가시", "없는곡"]
+
