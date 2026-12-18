@@ -60,6 +60,7 @@ NOW = datetime(2026, 12, 18, 12, 0, tzinfo=crawl.KST)
 @pytest.fixture
 def kconn(conn):
     conn.execute(crawl.KONO_DDL.replace("create table if not exists", "create temp table"))
+    conn.commit()  # run_kono_job이 실패하면 rollback하므로 임시 표를 먼저 확정한다
     return conn
 
 
@@ -124,3 +125,52 @@ def test_missing_key(monkeypatch, capsys):
     monkeypatch.delenv("DATA_GO_KR_KEY", raising=False)
     assert crawl.main(["kono"]) == 1
     assert "DATA_GO_KR_KEY" in capsys.readouterr().err
+
+
+class Failing(FakeApi):
+    """2쪽에서 게이트웨이 오류 JSON을 돌려준다."""
+
+    def request(self, method, url, params=None, **kw):
+        if params["pageNo"] == 2:
+            return json.dumps({"OpenAPI_ServiceResponse": {"cmmMsgHeader": {"errMsg": "SERVICE ERROR"}}})
+        return super().request(method, url, params, **kw)
+
+
+def test_failed_full_load_leaves_table_empty(kconn, monkeypatch):
+    monkeypatch.setattr(crawl, "KONO_PAGE_ROWS", 4)
+    with pytest.raises(crawl.CrawlError):
+        crawl.run_kono_job(kconn, Failing(ITEMS), "KEY", NOW)
+    assert count(kconn) == 0  # 다음 실행이 다시 전체 적재로 간다
+
+
+def test_bad_rows_skipped(kconn):
+    bad = [{k: v for k, v in ITEMS[0].items() if k != "OPN_ATMY_GRP_CD"},
+           {k: v for k, v in ITEMS[1].items() if k != "BPLC_NM"},
+           {k: v for k, v in ITEMS[2].items() if k not in ("MNG_NO", "SALS_STTS_CD")}]
+    s = crawl.run_kono_job(kconn, FakeApi(bad + [ITEMS[3]]), "KEY", NOW)
+    assert (s["bad_rows"], s["inserted"]) == (3, 1)
+
+
+def test_key_not_in_error(monkeypatch, capsys):
+    import requests
+
+    class Boom:
+        def request(self, *a, **kw):
+            raise requests.ConnectionError("HTTPSConnectionPool: url: /info?serviceKey=SECRET&pageNo=1")
+
+    class Conn:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def execute(self, *a):
+            class R:
+                def fetchone(self): return (False,)
+            return R()
+        def commit(self): pass
+        def rollback(self): pass
+
+    monkeypatch.setenv("DATA_GO_KR_KEY", "SECRET")
+    monkeypatch.setattr(crawl, "connect", lambda: Conn())
+    monkeypatch.setattr(crawl, "TJ", lambda *a, **kw: Boom())
+    assert crawl.main(["kono"]) == 1
+    err = capsys.readouterr().err
+    assert "SECRET" not in err and "serviceKey=***" in err

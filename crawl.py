@@ -439,36 +439,56 @@ def parse_kono_page(body: str) -> tuple[list[dict], int]:
         raise CrawlError(f"공공데이터 응답을 읽을 수 없다: {body[:200]!r}") from None
 
 
+def redact_key(text: str, key: str) -> str:
+    """요청 오류 글(requests의 repr 등)에 URL이 통째로 들어오므로 serviceKey를 가린다."""
+    text = re.sub(r"serviceKey=[^&\s'\"]*", "serviceKey=***", text)
+    return text.replace(key, "***") if key else text
+
+
 def run_kono_job(conn, http, key: str, now: datetime) -> dict:
-    """표가 비었으면 영업 중인 곳 전부, 아니면 최근 3일 안에 바뀐 곳만(폐업은 있는 행만 open=false)."""
+    """표가 비었으면 영업 중인 곳 전부, 아니면 최근 3일 안에 바뀐 곳만(폐업은 있는 행만 open=false).
+    전체 적재는 끝에서 한 번만 커밋한다: 중간에 죽으면 표가 비어 있어 다음 실행이 전체부터 다시 한다."""
     full = not conn.execute("SELECT EXISTS (SELECT 1 FROM kono)").fetchone()[0]
     cond = ({"cond[SALS_STTS_CD::EQ]": KONO_OPEN} if full else
             {"cond[DAT_UPDT_PNT::GTE]": (now.astimezone(KST) - timedelta(days=KONO_DELTA_DAYS)).strftime("%Y%m%d%H%M%S")})
-    s = {"pages": 0, "rows": 0, "no_coord": 0, "inserted": 0, "updated": 0}
+    s = {"pages": 0, "rows": 0, "no_coord": 0, "bad_rows": 0, "inserted": 0, "updated": 0}
     page = 0
-    while True:
-        page += 1
-        items, total = parse_kono_page(http.request("GET", KONO_URL, params={
-            "serviceKey": key, "pageNo": page, "numOfRows": KONO_PAGE_ROWS, "returnType": "json", **cond}))
-        s["pages"] += 1
-        s["rows"] += len(items)
-        konos = []
-        for it in items:
-            if it.get("SALS_STTS_CD") != KONO_OPEN:
-                s["updated"] += conn.execute("UPDATE kono SET open = false, updated_at = now() WHERE source_key = %s",
-                                             (kono_key(it),)).rowcount
-            elif (k := kono_from_item(it)) is None:
-                s["no_coord"] += 1
-            else:
-                konos.append(k)
-        for field, n in upsert_konos(conn, konos).items():
-            s[field] += n
+    try:
+        while True:
+            page += 1
+            try:
+                body = http.request("GET", KONO_URL, params={
+                    "serviceKey": key, "pageNo": page, "numOfRows": KONO_PAGE_ROWS, "returnType": "json", **cond})
+            except (CrawlError, requests.RequestException) as e:
+                raise CrawlError(redact_key(str(e), key)) from None
+            items, total = parse_kono_page(body)
+            s["pages"] += 1
+            s["rows"] += len(items)
+            konos = []
+            for it in items:
+                try:
+                    if it.get("SALS_STTS_CD") != KONO_OPEN:
+                        s["updated"] += conn.execute(
+                            "UPDATE kono SET open = false, updated_at = now() WHERE source_key = %s",
+                            (kono_key(it),)).rowcount
+                    elif (k := kono_from_item(it)) is None:
+                        s["no_coord"] += 1
+                    else:
+                        konos.append(k)
+                except (KeyError, TypeError, AttributeError):  # 관리번호·이름이 없는 행
+                    s["bad_rows"] += 1
+            for field, n in upsert_konos(conn, konos).items():
+                s[field] += n
+            if not full:
+                conn.commit()
+            if page * KONO_PAGE_ROWS >= total or not items:
+                break
         conn.commit()
-        if page * KONO_PAGE_ROWS >= total or not items:
-            break
+    except BaseException:
+        conn.rollback()
+        raise
     print(json.dumps(s))
     return s
-
 
 def connect() -> psycopg.Connection:
     """서버(conf/config.go)와 같은 환경변수 이름. 커밋은 부르는 쪽이 한다."""
