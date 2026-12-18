@@ -40,6 +40,21 @@ def test_chart_sets_scores_and_zeroes_dropped(conn):
     assert rows(conn, "country, created_at")[2] == ('KOR', D2000)
 
 
+def test_chart_accumulates_popularity(conn):
+    crawl.insert_songs(conn, [crawl.Song(n, 'a', 'b') for n in (1, 2, 3)])
+    conn.execute("UPDATE song_info SET popularity = CASE song_number WHEN 1 THEN 0.5 WHEN 2 THEN 0.2 ELSE 0 END")
+    crawl.apply_chart(conn, [(1, crawl.Song(1, 'a', 'b')), (100, crawl.Song(3, 'a', 'b'))])
+    got = [p for (p,) in rows(conn, "popularity")]
+    assert got == pytest.approx([0.5 * 0.98 + 0.1, 0.2 * 0.98, 0.001], rel=1e-5)
+
+
+def test_chart_popularity_capped_at_1(conn):
+    crawl.insert_songs(conn, [crawl.Song(1, 'a', 'b')])
+    conn.execute("UPDATE song_info SET popularity = 0.95")
+    crawl.apply_chart(conn, [(1, crawl.Song(1, 'a', 'b'))])
+    assert rows(conn, "popularity") == [(1.0,)]
+
+
 def test_chart_rank_out_of_range_fails(conn):
     with pytest.raises(crawl.CrawlError):
         crawl.apply_chart(conn, [(101, crawl.Song(1, 'a', 'b'))])
