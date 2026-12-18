@@ -19,6 +19,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 import requests
 from bs4 import BeautifulSoup
+from pyproj import Transformer
 
 KST = ZoneInfo("Asia/Seoul")
 UNKNOWN_DATE = date(2000, 1, 1)
@@ -340,6 +341,43 @@ def pick(title: str, artist: str, rows: list[MelonRow], aliases: set[tuple[str, 
 
 
 # ── DB ────────────────────────────────────────────────────
+
+# 공공데이터포털 노래연습장 인허가 API(apis.data.go.kr/1741000/karaoke_rooms/info) 칸:
+# MNG_NO 관리번호, BPLC_NM 사업장명, SALS_STTS_CD 영업상태("01"=영업/정상, 그 외는 폐업 등),
+# ROAD_NM_ADDR 도로명주소, LOTNO_ADDR 지번주소, CRD_INFO_X/Y 좌표(EPSG:5174, 문자열, 없으면 ""),
+# DAT_UPDT_PNT 갱신시점("YYYY-MM-DD HH:MM:SS")
+KONO_OPEN = "01"
+KONO_COIN = re.compile("코인|코노|동전")
+# 중부원점(TM) 좌표 -> 위경도. 만드는 비용이 커서 한 번만 만든다.
+_TO_WGS84 = Transformer.from_crs("EPSG:5174", "EPSG:4326", always_xy=True)
+
+
+@dataclass(frozen=True)
+class Kono:
+    source_key: str
+    name: str
+    address: str | None
+    lat: float
+    lng: float
+    open: bool
+    name_coin: bool
+
+
+def to_wgs84(x: float, y: float) -> tuple[float, float]:
+    lng, lat = _TO_WGS84.transform(x, y)
+    return lat, lng
+
+
+def kono_from_item(item: dict) -> Kono | None:
+    """좌표가 없는 행은 지도에 못 그리니 None."""
+    x, y = item.get("CRD_INFO_X"), item.get("CRD_INFO_Y")
+    if not x or not y:
+        return None
+    lat, lng = to_wgs84(float(x), float(y))
+    name = clean(item["BPLC_NM"])
+    return Kono(item["MNG_NO"], name, item.get("ROAD_NM_ADDR") or item.get("LOTNO_ADDR") or None,
+                lat, lng, item.get("SALS_STTS_CD") == KONO_OPEN, bool(KONO_COIN.search(name)))
+
 
 def connect() -> psycopg.Connection:
     """서버(conf/config.go)와 같은 환경변수 이름. 커밋은 부르는 쪽이 한다."""
