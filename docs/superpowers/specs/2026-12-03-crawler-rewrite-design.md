@@ -90,7 +90,7 @@ TJ가 주는 제목·가수에는 보이지 않는 글자(U+200B)가 붙어 있�
 ### 7.4 DB에 쓰는 규칙
 
 - **곡번호 하나에 행 하나.** 같은 곡번호가 이미 있으면 넣지 않는다. TJ가 제목 표기를 고쳐도 행이 늘지 않게 하려는 것이다. 유일키 충돌은 `ON CONFLICT DO NOTHING`으로 한 번 더 막는다. [제안]
-- 쓰는 컬럼: `song_number`, `song_name`, `artist_name`, `is_mr`, `is_live`, `country`, `song_name_chosung`, `artist_name_chosung`, `created_at`. `chart` 모드만 `tj_score`를 고친다. 다른 컬럼은 건드리지 않는다.
+- 쓰는 컬럼: `song_number`, `song_name`, `artist_name`, `is_mr`, `is_live`, `country`, `song_name_chosung`, `artist_name_chosung`, `created_at`. `chart` 모드만 `tj_score`와 `popularity`를 고친다. 다른 컬럼은 건드리지 않는다.
 - `country` 값은 TJ 필터 값 그대로 `KOR`, `ENG`, `JPN`이고 모르면 NULL이다. 서버 코드는 지금 이 컬럼을 읽지 않는다(확인). [제안]
 - `created_at`은 TJ 등록일의 한국 시간 0시다. 등록일을 모르는 곡은 `2000-01-01`로 넣는다. [제안]
 - 이미 있는 곡번호는 MR·국가 값이 새로 읽은 것과 달라도 그대로 둔다. 먼저 들어간 값이 남는다.
@@ -134,6 +134,7 @@ TJ가 주는 제목·가수에는 보이지 않는 글자(U+200B)가 붙어 있�
   1. 차트 곡 중 DB에 없는 번호를 넣는다(제목·가수·MR·라이브는 응답 값, 국가 `KOR`, `created_at`은 `2000-01-01`). 11월 차트의 절반이 2010년 이전 곡이었다.
   2. 0이 아닌 `tj_score`를 전부 0으로 내린다.
   3. 차트 곡에 `(101 - 순위) / 100`을 넣는다. 1위 1.0, 100위 0.01. 서버가 `tj_score + popularity`(둘 다 0~1)로 더하기 때문이다.
+  4. `popularity`가 0보다 큰 곡을 `× 0.98`로 감쇠하고, 차트 곡에 `least(1, popularity + 0.1 × (101 - 순위) / 100)`을 더한다. 같은 트랜잭션이라 실패하면 둘 다 그대로다.
 
 ### 7.9 테스트
 

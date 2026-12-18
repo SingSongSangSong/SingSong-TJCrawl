@@ -375,7 +375,7 @@ def insert_songs(conn, songs: Iterable[Song]) -> int:
 
 
 def apply_chart(conn, ranked: list[tuple[int, Song]]) -> int:
-    """차트 순위 → tj_score. 빠진 곡은 0. 새로 넣은 행 수."""
+    """차트 순위 → tj_score(빠진 곡은 0)와 popularity(감쇠 후 누적). 새로 넣은 행 수."""
     for rank, _ in ranked:
         if not 1 <= rank <= 100:
             raise CrawlError(f"차트 순위가 1~100이 아니다: {rank}")
@@ -384,6 +384,9 @@ def apply_chart(conn, ranked: list[tuple[int, Song]]) -> int:
     with conn.cursor() as cur:
         cur.executemany("UPDATE song_info SET tj_score = (101 - %s) / 100.0 WHERE song_number = %s",
                         [(rank, s.number) for rank, s in ranked])
+        cur.execute("UPDATE song_info SET popularity = popularity * 0.98 WHERE popularity > 0")
+        cur.executemany("UPDATE song_info SET popularity = least(1, popularity + 0.1 * (101 - %s) / 100.0)"
+                        " WHERE song_number = %s", [(rank, s.number) for rank, s in ranked])
     return inserted
 
 

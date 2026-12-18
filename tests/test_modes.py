@@ -50,8 +50,10 @@ def test_chart_request_and_scores(conn):
 
 def test_chart_fails_on_bad_response_and_keeps_scores(conn):
     crawl.run_chart(conn, FakeTJ(read("chart.json")), date(2026, 12, 3))
+    pop = rows(conn, "popularity")
     with pytest.raises(crawl.CrawlError):
         crawl.run_chart(conn, FakeTJ('{"resultCode":"99","resultData":{"items":[]}}'), date(2026, 12, 10))
+    assert rows(conn, "popularity") == pop
     assert [round(s, 2) for (s,) in rows(conn, "tj_score")] == [0.01, 0.17, 1.0]
 
 
