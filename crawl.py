@@ -37,6 +37,10 @@ class Blocked(CrawlError):
     """403·429."""
 
 
+class MelonGone(CrawlError):
+    """멜론 검색엔 남았지만 지운 곡: 곡 쪽 대신 "존재하지 않는 곡 정보" 알림만 오는 쪽."""
+
+
 @dataclass(frozen=True)
 class Song:
     number: int
@@ -312,6 +316,8 @@ def parse_melon_song(html: str) -> MelonSong:
     """멜론 곡 쪽 → 표지·장르·발매일·연도·가사. 없는 값은 None, 곡 쪽이 아니면 CrawlError."""
     soup = BeautifulSoup(html, "html.parser")
     if soup.select_one('meta[property="og:title"]') is None:
+        if soup.select_one("input#targetId"):  # 지운 곡·권리침해 임시조치: 경고창만 띄우고 뒤로 가는 쪽
+            raise MelonGone("멜론이 지운 곡이다")
         raise CrawlError(f"멜론 곡 쪽이 아니다: 차단·점검이거나 모양이 바뀌었다 ({soup.get_text(' ', strip=True)[:80]})")
     img = soup.select_one('meta[property="og:image"]')
     url = img.get("content", "") if img else ""
@@ -817,7 +823,7 @@ def melon_detail_targets(conn) -> list[tuple[str, list[int]]]:
 def run_melon_job(conn, http, today: date, limit: int = MELON_JOB_LIMIT) -> dict:
     """멜론 요청(검색+곡 쪽)을 limit번까지 보내 찾은 곡의 album·melon_song_id·장르·연도·가사를 채우고, 결과는 melon_search에 남긴다."""
     stat = dict.fromkeys(("groups", "searched", "found", "not_found", "rematched", "details", "skipped_empty",
-                          "stored", "updated", "meta", "detail_failed", "retried", "retry_found"), 0)
+                          "stored", "updated", "meta", "detail_failed", "retried", "retry_found", "gone"), 0)
     if conn.execute("SELECT 1 FROM melon_search WHERE search_key = %s AND (searched_at AT TIME ZONE 'Asia/Seoul')::date = %s",
                     (MELON_BLOCK_KEY, today)).fetchone():
         print("멜론이 막아서 내일까지 쉰다")
@@ -843,12 +849,15 @@ def run_melon_job(conn, http, today: date, limit: int = MELON_JOB_LIMIT) -> dict
             conn.commit()
             print(f"멈춘 곡: melon_song_id={sid} (멜론이 막음)")
             raise
-        except CrawlError:  # 이 곡만 계속 실패해 매시간 같은 곳에서 멈추지 않도록 빈 줄을 남긴다
+        except CrawlError as e:  # 이 곡만 계속 실패해 매시간 같은 곳에서 멈추지 않도록 빈 줄을 남긴다
             conn.rollback()
             _melon_meta(conn, ids, sid, MelonSong(None, None, None, None, None))
             conn.commit()
             stat["detail_failed"] += 1
-            fails += 1
+            if isinstance(e, MelonGone):  # 지운 곡이 이어지는 건 쪽 모양이 바뀐 신호가 아니다
+                stat["gone"] += 1
+            else:
+                fails += 1
             print(f"건너뛴 곡: melon_song_id={sid}")
             if fails >= MELON_DETAIL_FAIL_LIMIT:
                 raise CrawlError(f"곡 쪽이 {MELON_DETAIL_FAIL_LIMIT}곡 연달아 실패했다: 쪽 모양이 바뀌었을 수 있다")
@@ -902,11 +911,16 @@ def run_melon_job(conn, http, today: date, limit: int = MELON_JOB_LIMIT) -> dict
                     return False  # 다시 맞춤 길은 요청 자리를 미리 잡지 않았다: 기록하지 않아 다음 실행이 다시 맞춘다
                 stat["rematched"] += 1
             image = None
-            if hit:
-                if hit.song_id not in pages:
-                    html = http.request("GET", MELON_DETAIL_URL, params={"songId": hit.song_id})
-                    stat["details"] += 1
+            if hit and hit.song_id not in pages:
+                html = http.request("GET", MELON_DETAIL_URL, params={"songId": hit.song_id})
+                stat["details"] += 1
+                try:
                     pages[hit.song_id] = parse_melon_song(html)
+                except MelonGone:  # 지운 곡은 후보에서 빼고 못 찾은 것으로 둔다: 하루 실행을 멈추지 않는다
+                    stat["gone"] += 1
+                    rows = [r for r in rows if r.song_id != hit.song_id]
+                    hit = None
+            if hit:
                 song = pages[hit.song_id]
                 image = song.image
                 stat["updated"] += _melon_fill(conn, ids, image, hit.song_id)

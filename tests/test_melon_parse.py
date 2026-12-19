@@ -174,3 +174,12 @@ def test_pick_uses_learned_alias_only_on_same_title():
 
 def test_same_hangul_bracket_is_group_not_alias():
     assert crawl.same_song("노래", "태연(소녀시대)", "노래", "소녀시대") is False
+
+def test_parse_song_deleted_song_page():
+    # 멜론 검색엔 남았지만 지운 곡: 곡 쪽 대신 "존재하지 않는 곡 정보" 알림만 오는 쪽(2026-12-19 安室奈美恵 곡들)
+    html = (FIX / "melon_gone.html").read_text(encoding="utf-8")
+    with pytest.raises(crawl.MelonGone):
+        crawl.parse_melon_song(html)
+    with pytest.raises(crawl.CrawlError) as e:  # 다른 이상한 쪽은 지운 곡으로 보지 않는다
+        crawl.parse_melon_song("<html>로그인</html>")
+    assert not isinstance(e.value, crawl.MelonGone)

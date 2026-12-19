@@ -1,0 +1,16 @@
+
+<div id="conts" data-targetId="song">
+	<input type="hidden" id="targetId" value="song" />
+</div>
+<input type="hidden" id="returnUrl" value="" />
+<script type="text/javascript">
+	var targetId = document.getElementById("targetId").value;
+	if(targetId == "song") {
+		alert('존재하지 않는 곡 정보입니다.');
+	} else if(targetId == "tsSong") {
+		alert('권리침해 신고에 의해 임시조치 되었습니다.');
+	} else {
+		alert('잘못된 접근입니다.');
+	}
+	window.history.back();
+</script>
