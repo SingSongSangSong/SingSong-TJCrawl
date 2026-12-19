@@ -656,6 +656,7 @@ MELON_SEARCH_URL = "https://www.melon.com/search/song/index.htm"
 MELON_DETAIL_URL = "https://www.melon.com/song/detail.htm"
 MELON_PAUSE = 6  # 2026-12-04에 1초 간격으로 약 465번 만에 406으로 막혀 느리게 바꿨다
 MELON_EMPTY_LIMIT = 30  # 결과 없음이 이만큼 이어지면 차단이거나 쪽 모양이 바뀐 것으로 보고 멈춘다
+MELON_CANARY_Q = "가시 버즈"  # 멜론에 꼭 있는 곡: 결과 없음이 이어질 때 이 검색도 비면 그때 멈춘다
 MELON_COUNTRY_ORDER = "case country when 'KOR' then 0 when 'ENG' then 1 when 'JPN' then 2 else 3 end"
 
 
@@ -823,7 +824,7 @@ def melon_detail_targets(conn) -> list[tuple[str, list[int]]]:
 def run_melon_job(conn, http, today: date, limit: int = MELON_JOB_LIMIT) -> dict:
     """멜론 요청(검색+곡 쪽)을 limit번까지 보내 찾은 곡의 album·melon_song_id·장르·연도·가사를 채우고, 결과는 melon_search에 남긴다."""
     stat = dict.fromkeys(("groups", "searched", "found", "not_found", "rematched", "details", "skipped_empty",
-                          "stored", "updated", "meta", "detail_failed", "retried", "retry_found", "gone"), 0)
+                          "stored", "updated", "meta", "detail_failed", "retried", "retry_found", "gone", "checked"), 0)
     if conn.execute("SELECT 1 FROM melon_search WHERE search_key = %s AND (searched_at AT TIME ZONE 'Asia/Seoul')::date = %s",
                     (MELON_BLOCK_KEY, today)).fetchone():
         print("멜론이 막아서 내일까지 쉰다")
@@ -876,7 +877,7 @@ def run_melon_job(conn, http, today: date, limit: int = MELON_JOB_LIMIT) -> dict
     # 못 찾은 묶음의 후보 줄에서 배운 가수 별칭(IU ↔ 아이유). 요청 없이 다시 맞춰 본다
     aliases = learn_aliases((groups[k][1], groups[k][2], [MelonRow(*r) for r in v[5]])
                             for k, v in done.items() if v[1] is False and v[5])
-    used = lambda: stat["searched"] + stat["retried"] + stat["details"]
+    used = lambda: stat["searched"] + stat["retried"] + stat["details"] + stat["checked"]
     empty = 0
     hits: set[str] = set()  # 이번 실행에 찾은 묶음
     missed: set[str] = set()  # 처음 검색에서 못 찾은 묶음(전에 못 찾은 것 + 이번에 못 찾은 것)
@@ -934,7 +935,11 @@ def run_melon_job(conn, http, today: date, limit: int = MELON_JOB_LIMIT) -> dict
             conn.commit()
             recorded = True
             (hits if hit else missed).add(base)
-            if empty >= MELON_EMPTY_LIMIT:
+            if empty >= MELON_EMPTY_LIMIT:  # 메들리·중국 곡처럼 멜론에 정말 없는 곡이 이어진 것인지 아는 곡 검색으로 가린다
+                stat["checked"] += 1
+                if parse_melon_search(http.request("GET", MELON_SEARCH_URL, params={"q": MELON_CANARY_Q})):
+                    empty = 0
+                    return True
                 raise CrawlError(f"검색 결과 없음이 {MELON_EMPTY_LIMIT}번 이어졌다: 차단이거나 쪽 모양이 바뀌었을 수 있다")
             return True
         except Blocked:

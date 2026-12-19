@@ -185,6 +185,17 @@ def test_thirty_empty_searches_in_a_row_stop(conn):
     assert len(stored(conn)) >= 29
 
 
+def test_thirty_real_misses_go_on_when_known_song_is_found(conn):
+    table(conn)
+    for i in range(35):
+        add(conn, i + 1, f"곡{i}", "가수")
+    http = Fake(searches={crawl.MELON_CANARY_Q: "search"})
+    s = crawl.run_melon_job(conn, http, TODAY)
+    st = stored(conn)  # 메들리처럼 멜론에 정말 없는 곡이 이어져도 멈추지 않고 끝까지 돈다
+    assert all(f"곡{i}\t가수" in st for i in range(35)) and s["searched"] == 35 and s["checked"] >= 1
+    assert [p["q"] for u, p in http.calls].count(crawl.MELON_CANARY_Q) == s["checked"]
+
+
 def test_crawl_error_group_is_recorded_and_skipped_next_run(conn):
     seed(conn)
     http = Fake(searches={"가시 버즈": "<html>점검 중</html>", "없는곡 버즈": "search"})
