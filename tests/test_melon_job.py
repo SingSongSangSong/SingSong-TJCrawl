@@ -3,7 +3,7 @@ from datetime import date
 import pytest
 
 import crawl
-from tests.test_melon_fetch import Fake
+from tests.test_melon_fetch import Fake, read
 from tests.test_melon_load import add
 
 TODAY = date(2026, 12, 6)
@@ -340,3 +340,52 @@ def test_title_only_searches_come_after_first_pass(conn):
     crawl.run_melon_job(conn, http, TODAY)
     assert [p["q"] for u, p in http.calls if u == crawl.MELON_SEARCH_URL] == ["가시 버즈", "없는곡 버즈", "가시", "없는곡"]
 
+
+
+class Gone(Fake):
+    """songId가 gone에 들어 있으면 멜론이 지운 곡 쪽을 돌려준다."""
+
+    def __init__(self, gone, **kw):
+        super().__init__(**kw)
+        self.gone = gone
+
+    def request(self, method, url, params=None, **kw):
+        if url == crawl.MELON_DETAIL_URL and params.get("songId") in self.gone:
+            self.calls.append((url, params))
+            return read("melon_gone.html")
+        return super().request(method, url, params, **kw)
+
+
+def test_rematch_to_deleted_song_is_skipped_and_job_goes_on(conn):
+    table(conn)
+    conn.execute("insert into melon_search (search_key, found, rows) values "
+                 "('가시\t버즈', false, '[[\"999\",\"가시\",\"버즈\",\"1\"],[\"5\",\"다른곡\",\"남\",\"2\"]]'), "
+                 "('사랑\t버즈', false, '[[\"732519\",\"사랑\",\"버즈\",\"300646\"]]')")
+    add(conn, 1, "가시", "버즈")
+    add(conn, 2, "사랑", "버즈")
+    s = crawl.run_melon_job(conn, Gone({"999"}), TODAY)  # 전에는 여기서 CrawlError로 하루 실행이 멈췄다
+    assert s["gone"] == 1 and s["rematched"] == 2
+    assert stored(conn)["가시\t버즈"][0] is False
+    assert stored(conn)["가시\t버즈"][4] == [["5", "다른곡", "남", "2"]]  # 지운 곡은 후보에서 뺀다
+    assert songs(conn)[1][0] is None and songs(conn)[2][0] == "732519"
+    http = Gone({"999"})
+    crawl.run_melon_job(conn, http, TODAY)
+    assert {"songId": "999"} not in [p for u, p in http.calls if u == crawl.MELON_DETAIL_URL]
+
+
+def test_search_hit_on_deleted_song_counts_as_not_found(conn):
+    seed(conn)
+    s = crawl.run_melon_job(conn, Gone({"732519"}, searches={"가시 버즈": "search"}), TODAY)
+    assert s["gone"] == 1 and s["found"] == 0
+    assert stored(conn)["가시\t버즈"][0] is False
+    assert all(r[0] != "732519" for r in stored(conn)["가시\t버즈"][4])
+    assert songs(conn)[1][0] is None
+
+
+def test_detail_only_deleted_songs_do_not_stop_the_job(conn):
+    table(conn)
+    ids = [str(100 + i) for i in range(5)]
+    for i, sid in enumerate(ids, 1):
+        add(conn, i, f"곡{i}", "버즈", song_id=sid)
+    s = crawl.run_melon_job(conn, Gone(set(ids)), TODAY)  # 깨진 쪽 5곡이면 멈추지만 지운 곡은 아니다
+    assert s["detail_failed"] == 5 and s["gone"] == 5
