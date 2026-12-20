@@ -1042,6 +1042,47 @@ def run_chart(conn, tj, today: date) -> int:
     return inserted
 
 
+MELON_LIKE_URL = "https://www.melon.com/commonlike/getSongLike.json"
+MELON_LIKE_BATCH = 100  # 2026-12-20에 id 100개를 한 번에 보내 100개가 다 돌아오는 것을 확인했다
+
+
+def melon_like_ids(conn) -> list[str]:
+    """숫자인 melon_song_id를 중복 없이: 좋아요가 비었거나 0인 곡이 있는 id를 먼저."""
+    return [r[0] for r in conn.execute(
+        "select melon_song_id from song_info where deleted_at is null and melon_song_id ~ '^[0-9]+$' "
+        "group by melon_song_id order by bool_or(coalesce(melon_likes, 0) = 0) desc, melon_song_id")]
+
+
+def run_melon_likes(conn, http, batch: int = MELON_LIKE_BATCH, limit: int | None = None) -> dict:
+    """멜론 좋아요 수를 batch개씩 받아 같은 melon_song_id의 song_info.melon_likes를 고친다(묶음마다 커밋).
+    멜론이 안 돌려준 id는 그대로 둔다. 막히면(Blocked) 끝난 묶음은 남기고 그대로 던진다."""
+    stat = {"requests": 0, "ids": 0, "updated": 0}
+    ids = melon_like_ids(conn)
+    conn.commit()
+    for i in range(0, len(ids), batch):
+        if limit is not None and stat["requests"] >= limit:
+            break
+        chunk = ids[i:i + batch]
+        try:
+            body = http.request("GET", f"{MELON_LIKE_URL}?contsIds={','.join(chunk)}")
+        except Blocked:
+            print(f"멈춘 묶음: {chunk[0]}부터 {len(chunk)}개 (멜론이 막음) {stat}")
+            raise
+        stat["requests"] += 1
+        try:
+            rows = [(int(r["SUMMCNT"]), str(r["CONTSID"])) for r in json.loads(body)["contsLike"]]
+        except (ValueError, KeyError, TypeError) as e:
+            raise CrawlError(f"좋아요 응답을 읽을 수 없다: {e!r} {body[:100]!r}")
+        stat["ids"] += len(rows)
+        for cnt, sid in rows:
+            stat["updated"] += conn.execute(
+                "update song_info set melon_likes = %s where melon_song_id = %s and melon_likes is distinct from %s",
+                (cnt, sid, cnt)).rowcount
+        conn.commit()
+    print(stat)
+    return stat
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="crawl.py")
     sub = ap.add_subparsers(dest="mode", required=True)
@@ -1063,6 +1104,10 @@ def main(argv: list[str] | None = None) -> int:
     mj = sub.add_parser("melon", help="멜론을 한도만큼 검색해 곡을 바로 채운다(CronJob용)")
     mj.add_argument("--limit", type=int, default=MELON_JOB_LIMIT, help="한 번에 보낼 멜론 요청(검색+곡 쪽) 최대 횟수")
     mj.add_argument("--pause", type=float, default=MELON_PAUSE, help="요청 사이 쉬는 초")
+    ml2 = sub.add_parser("melon-likes", help="멜론 좋아요 수로 song_info.melon_likes를 채우고 고친다(CronJob용)")
+    ml2.add_argument("--batch", type=int, default=MELON_LIKE_BATCH, help="요청 하나에 보낼 id 수")
+    ml2.add_argument("--limit", type=int, help="이번에 보낼 요청 최대 횟수")
+    ml2.add_argument("--pause", type=float, default=MELON_PAUSE, help="요청 사이 쉬는 초")
     sub.add_parser("kono", help="공공데이터 노래연습장을 kono 표에 넣는다(CronJob용, DATA_GO_KR_KEY 필요)")
     sub.add_parser("new", help="지난달 신곡을 넣는다")
     sub.add_parser("chart", help="주간 TOP100을 tj_score에 반영한다")
@@ -1082,6 +1127,10 @@ def main(argv: list[str] | None = None) -> int:
                 ensure_melon_search(conn)
                 run_melon_job(conn, TJ(pause=args.pause, retry_waits=(30,), follow_redirects=True),
                               datetime.now(KST).date(), args.limit)
+        elif args.mode == "melon-likes":
+            with connect() as conn:
+                run_melon_likes(conn, TJ(pause=args.pause, retry_waits=(30,), follow_redirects=True),
+                                batch=args.batch, limit=args.limit)
         elif args.mode == "kono":
             key = unquote(os.environ.get("DATA_GO_KR_KEY", ""))
             if not key:
