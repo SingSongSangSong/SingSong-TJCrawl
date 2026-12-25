@@ -83,7 +83,7 @@ JONG_SPLIT = {"ㄳ": "ㄱㅅ", "ㄵ": "ㄴㅈ", "ㄶ": "ㄴㅎ", "ㄺ": "ㄹㄱ"
               "ㄾ": "ㄹㅌ", "ㄿ": "ㄹㅍ", "ㅀ": "ㄹㅎ", "ㅄ": "ㅂㅅ"}
 JONG_SOUND = dict(zip("ㄲㅋㄳㄺㅅㅆㅈㅊㅌㅎㅍㄿㅄㄵㄶㄻㄼㄽㄾㅀ", "ㄱㄱㄱㄱㄷㄷㄷㄷㄷㄷㅂㅂㅂㄴㄴㅁㄹㄹㄹㄹ"))
 NASAL = {"ㄱ": "ㅇ", "ㄷ": "ㄴ", "ㅂ": "ㅁ"}
-I_VOWEL = 20
+I_VOWEL, YEO_VOWEL = 20, 6
 
 
 def _join(jong: str, cho: str, jung: int) -> tuple[str, str]:
@@ -93,6 +93,8 @@ def _join(jong: str, cho: str, jung: int) -> tuple[str, str]:
         if cho == "ㅇ":
             return (" ", stay) if stay != " " else (" ", "ㅇ")
         return stay, {"ㄱ": "ㅋ", "ㄷ": "ㅌ", "ㅈ": "ㅊ", "ㅅ": "ㅅ"}[cho]
+    if cho == "ㅎ" and (move == "ㅈ" or move == "ㄷ" and jung in (I_VOWEL, YEO_VOWEL)):  # 잊혀 → 이쳐, 닫히 → 다치
+        return stay, "ㅊ"
     if cho == "ㅇ" and jong not in " ㅇ":
         if jung == I_VOWEL and move in "ㄷㅌ":  # 같이 → 가치
             move = {"ㄷ": "ㅈ", "ㅌ": "ㅊ"}[move]
@@ -1231,7 +1233,7 @@ def main(argv: list[str] | None = None) -> int:
                     ensure_foreign_name(conn)
                     fill_roman(conn)
                 except psycopg.Error as e:
-                    raise CrawlError(f"발음을 채우지 못했다: {e}") from e
+                    raise CrawlError(f"발음만 채우지 못했다. 나머지는 저장했으니 crawl.py roman만 다시 돌린다: {e}") from e
         elif args.dry_run:
             run_load(None, args.pages, args.dates, True)
         else:

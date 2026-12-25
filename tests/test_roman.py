@@ -11,6 +11,7 @@ import crawl
     ("앉아", "anja"), ("읽어", "ilgeo"), ("없는", "eomneun"), ("꽃길", "kkotgil"),
     ("너의 의미", "neoui uimi"), ("벚꽃 엔딩", "beotkkot ending"),
     ("싫어", "sireo"), ("많이", "mani"), ("안녕", "annyeong"), ("별나라", "byeollara"), ("몰라", "molla"),
+    ("잊혀진", "ichyeojin"), ("닫히면", "dachimyeon"), ("갇혀", "gachyeo"), ("앉히다", "anchida"),
     ("Love Dive", "Love Dive"), ("2002년 (Feat. 민수)", "2002nyeon (Feat. minsu)"), ("夜に駆ける", "夜に駆ける"),
 ])
 def test_romanize(ko, roman):
@@ -49,4 +50,5 @@ def test_new_songs_are_committed_before_roman_fails(monkeypatch, capsys):
     monkeypatch.setattr(crawl, "fill_roman", broken)
     assert crawl.main(["new"]) == 1
     assert log == ["new", "commit", "roman"]
-    assert "발음" in capsys.readouterr().err
+    # 차트를 다시 돌리면 점수가 두 번 바뀌니 무엇을 돌려야 하는지 적는다
+    assert "crawl.py roman" in capsys.readouterr().err
