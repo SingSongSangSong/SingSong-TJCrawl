@@ -12,6 +12,7 @@ python crawl.py <모드>
 |---|---|---|---|
 | `new` | 지난달~오늘 신곡 넣기 | CronJob, 매일 | 1번 |
 | `chart` | 가요 TOP100을 `tj_score`에 반영 | CronJob, 매주 | 1번 |
+| `roman` | 한글 제목의 로마자 발음을 `song_foreign_name`에 채우기. `new`와 `chart`도 끝에 같은 일을 한다 | 손으로, 한 번 | 0번 |
 | `backfill-fetch --nation N --digit D` | 검색 결과 쪽을 받아 `data/pages`에 저장 (DB 안 씀) | 손으로, 한 번 | 쪽 수만큼 |
 | `backfill-load [--dry-run]` | 저장한 파일을 읽어 DB에 넣기 | 손으로, 한 번 | 0번 |
 | `melon-fetch [--limit N] [--out 파일]` | 멜론에서 앨범 그림 주소를 찾아 `data/melon/results.jsonl`에 쌓기 (DB는 읽기만) | 손으로, 한 번 | 0번 (멜론에 요청) |

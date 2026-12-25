@@ -72,6 +72,61 @@ def get_chosung(text):
     return ''.join(result)
 
 
+# ── 로마자 발음(국립국어원 로마자 표기법) ─────────────────────
+
+CHO = "ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ"
+JONG = " ㄱㄲㄳㄴㄵㄶㄷㄹㄺㄻㄼㄽㄾㄿㅀㅁㅂㅄㅅㅆㅇㅈㅊㅋㅌㅍㅎ"  # 빈칸은 받침 없음
+CHO_ROMAN = dict(zip(CHO, "g kk n d tt r m b pp s ss _ j jj ch k t p h".split())) | {"ㅇ": ""}
+JUNG_ROMAN = "a ae ya yae eo e yeo ye o wa wae oe yo u wo we wi yu eu ui i".split()
+JONG_ROMAN = {" ": "", "ㄱ": "k", "ㄴ": "n", "ㄷ": "t", "ㄹ": "l", "ㅁ": "m", "ㅂ": "p", "ㅇ": "ng"}
+JONG_SPLIT = {"ㄳ": "ㄱㅅ", "ㄵ": "ㄴㅈ", "ㄶ": "ㄴㅎ", "ㄺ": "ㄹㄱ", "ㄻ": "ㄹㅁ", "ㄼ": "ㄹㅂ", "ㄽ": "ㄹㅅ",
+              "ㄾ": "ㄹㅌ", "ㄿ": "ㄹㅍ", "ㅀ": "ㄹㅎ", "ㅄ": "ㅂㅅ"}
+JONG_SOUND = dict(zip("ㄲㅋㄳㄺㅅㅆㅈㅊㅌㅎㅍㄿㅄㄵㄶㄻㄼㄽㄾㅀ", "ㄱㄱㄱㄱㄷㄷㄷㄷㄷㄷㅂㅂㅂㄴㄴㅁㄹㄹㄹㄹ"))
+NASAL = {"ㄱ": "ㅇ", "ㄷ": "ㄴ", "ㅂ": "ㅁ"}
+I_VOWEL, YEO_VOWEL = 20, 6
+
+
+def _join(jong: str, cho: str, jung: int) -> tuple[str, str]:
+    """앞 글자의 받침과 뒤 글자의 첫소리가 만나 바뀐 (받침, 첫소리)."""
+    stay, move = JONG_SPLIT.get(jong, " " + jong)
+    if move == "ㅎ" and cho in "ㄱㄷㅈㅅㅇ":  # 좋고 → 조코, 좋은 → 조은, 많이 → 마니
+        if cho == "ㅇ":
+            return (" ", stay) if stay != " " else (" ", "ㅇ")
+        return stay, {"ㄱ": "ㅋ", "ㄷ": "ㅌ", "ㅈ": "ㅊ", "ㅅ": "ㅅ"}[cho]
+    if cho == "ㅎ" and (move == "ㅈ" or move == "ㄷ" and jung in (I_VOWEL, YEO_VOWEL)):  # 잊혀 → 이쳐, 닫히 → 다치
+        return stay, "ㅊ"
+    if cho == "ㅇ" and jong not in " ㅇ":
+        if jung == I_VOWEL and move in "ㄷㅌ":  # 같이 → 가치
+            move = {"ㄷ": "ㅈ", "ㅌ": "ㅊ"}[move]
+        return stay, move
+    jong = JONG_SOUND.get(jong, jong)
+    if cho == "ㄹ" and jong in "ㄱㄷㅂㅁㅇ":  # 종로 → 종노
+        cho = "ㄴ"
+    if cho in "ㄴㅁ":
+        jong = NASAL.get(jong, jong)
+    if (jong, cho) in {("ㄴ", "ㄹ"), ("ㄹ", "ㄴ")}:  # 신라 → 실라
+        return "ㄹ", "ㄹ"
+    return jong, cho
+
+
+def _romanize_word(m: re.Match) -> str:
+    codes = [ord(c) - ord("가") for c in m.group()]
+    cho, jung, jong = [CHO[c // 588] for c in codes], [c // 28 % 21 for c in codes], [JONG[c % 28] for c in codes]
+    out = ""
+    for i in range(len(codes)):
+        first = "l" if cho[i] == "ㄹ" and i and jong[i - 1] == "ㄹ" else CHO_ROMAN[cho[i]]
+        if i + 1 < len(codes):
+            jong[i], cho[i + 1] = _join(jong[i], cho[i + 1], jung[i + 1])
+        out += first + JUNG_ROMAN[jung[i]] + JONG_ROMAN[JONG_SOUND.get(jong[i], jong[i])]
+    return out
+
+
+def romanize(text: str) -> str:
+    """한글만 소리 나는 대로 로마자로, 나머지 글자는 그대로."""
+    # shortcut: ㄴ이 덧나는 낱말(꽃잎 → kkonnip)은 못 맞힌다, 틀린 발음이 신고되면 예외 표를 둔다
+    return re.sub("[가-힣]+", _romanize_word, text)
+
+
 def make_song(number: int, title: str, artist: str, **rest) -> Song | None:
     title, artist = clean(title), clean(artist)
     if not title or not artist or len(title) > 255 or len(artist) > 255:
@@ -527,6 +582,35 @@ def insert_songs(conn, songs: Iterable[Song]) -> int:
               get_chosung(s.title), get_chosung(s.artist),
               datetime.combine(s.published or UNKNOWN_DATE, dtime.min, tzinfo=KST)) for s in new])
         return cur.rowcount if new else 0
+
+
+# 서버도 읽는 표. 색인까지 든 원본은 SingSong-Backend schema.sql
+FOREIGN_NAME_DDL = """create table if not exists song_foreign_name (
+    song_info_id bigint primary key,
+    name_en text not null default '',     -- 확인된 공식 영어 제목만
+    name_roman text not null default '',  -- 크롤러가 계산
+    artist_en text not null default '',   -- 확인된 공식 영어 표기만
+    updated_at timestamptz not null default now()
+);"""
+
+
+def ensure_foreign_name(conn) -> None:
+    conn.execute(FOREIGN_NAME_DDL)
+    conn.commit()
+
+
+def fill_roman(conn) -> int:
+    """한글 제목인데 발음이 빈 곡을 채운다. 영어 이름은 건드리지 않는다. 커밋은 하지 않는다. 채운 수."""
+    todo = conn.execute(
+        "select s.song_info_id, s.song_name from song_info s left join song_foreign_name f using (song_info_id)"
+        " where s.deleted_at is null and s.song_name ~ '[가-힣]' and coalesce(f.name_roman, '') = ''").fetchall()
+    with conn.cursor() as cur:
+        cur.executemany(
+            "insert into song_foreign_name (song_info_id, name_roman) values (%s, %s)"
+            " on conflict (song_info_id) do update set name_roman = excluded.name_roman, updated_at = now()",
+            [(i, romanize(name)) for i, name in todo])
+    print(f"발음을 채운 곡 {len(todo)}")
+    return len(todo)
 
 
 def apply_chart(conn, ranked: list[tuple[int, Song]]) -> int:
@@ -1111,6 +1195,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("kono", help="공공데이터 노래연습장을 kono 표에 넣는다(CronJob용, DATA_GO_KR_KEY 필요)")
     sub.add_parser("new", help="지난달 신곡을 넣는다")
     sub.add_parser("chart", help="주간 TOP100을 tj_score에 반영한다")
+    sub.add_parser("roman", help="한글 제목의 로마자 발음을 채운다(new·chart도 끝에 한다)")
     args = ap.parse_args(argv)
     try:
         if args.mode == "backfill-fetch":
@@ -1138,10 +1223,17 @@ def main(argv: list[str] | None = None) -> int:
             with connect() as conn:
                 ensure_kono(conn)
                 run_kono_job(conn, TJ(), key, datetime.now(KST))
-        elif args.mode in ("new", "chart"):
+        elif args.mode in ("new", "chart", "roman"):
             with connect() as conn:  # DB 설정 오류가 TJ 요청보다 먼저 드러나도록 먼저 연결
-                run = run_new if args.mode == "new" else run_chart
-                run(conn, TJ(), datetime.now(KST).date())
+                if args.mode != "roman":
+                    run = run_new if args.mode == "new" else run_chart
+                    run(conn, TJ(), datetime.now(KST).date())
+                    conn.commit()  # 발음 채우기가 실패해도 곡과 차트는 남긴다
+                try:
+                    ensure_foreign_name(conn)
+                    fill_roman(conn)
+                except psycopg.Error as e:
+                    raise CrawlError(f"발음만 채우지 못했다. 나머지는 저장했으니 crawl.py roman만 다시 돌린다: {e}") from e
         elif args.dry_run:
             run_load(None, args.pages, args.dates, True)
         else:
