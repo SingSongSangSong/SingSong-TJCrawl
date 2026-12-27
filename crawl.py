@@ -613,6 +613,21 @@ def fill_roman(conn) -> int:
     return len(todo)
 
 
+def fill_artist_en(conn) -> int:
+    """가수 영어 이름이 빈 곡에, 가수가 똑같은 다른 곡의 이름을 옮긴다. 이름이 여러 가지면 두고, 커밋은 하지 않는다. 채운 수."""
+    n = conn.execute(
+        "with known as (select s.artist_name, min(f.artist_en) as artist_en"
+        " from song_info s join song_foreign_name f using (song_info_id) where f.artist_en <> ''"
+        " group by 1 having count(distinct f.artist_en) = 1)"
+        " insert into song_foreign_name (song_info_id, artist_en)"
+        " select s.song_info_id, k.artist_en from song_info s join known k using (artist_name)"
+        " left join song_foreign_name f using (song_info_id)"
+        " where s.deleted_at is null and coalesce(f.artist_en, '') = ''"
+        " on conflict (song_info_id) do update set artist_en = excluded.artist_en, updated_at = now()").rowcount
+    print(f"가수 영어 이름을 옮긴 곡 {n}")
+    return n
+
+
 def apply_chart(conn, ranked: list[tuple[int, Song]]) -> int:
     """차트 순위 → tj_score(빠진 곡은 0)와 popularity(감쇠 후 누적). 새로 넣은 행 수."""
     for rank, _ in ranked:
@@ -1195,7 +1210,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("kono", help="공공데이터 노래연습장을 kono 표에 넣는다(CronJob용, DATA_GO_KR_KEY 필요)")
     sub.add_parser("new", help="지난달 신곡을 넣는다")
     sub.add_parser("chart", help="주간 TOP100을 tj_score에 반영한다")
-    sub.add_parser("roman", help="한글 제목의 로마자 발음을 채운다(new·chart도 끝에 한다)")
+    sub.add_parser("roman", help="한글 제목의 로마자 발음과 가수 영어 이름을 채운다(new·chart도 끝에 한다)")
     args = ap.parse_args(argv)
     try:
         if args.mode == "backfill-fetch":
@@ -1232,8 +1247,9 @@ def main(argv: list[str] | None = None) -> int:
                 try:
                     ensure_foreign_name(conn)
                     fill_roman(conn)
+                    fill_artist_en(conn)
                 except psycopg.Error as e:
-                    raise CrawlError(f"발음만 채우지 못했다. 나머지는 저장했으니 crawl.py roman만 다시 돌린다: {e}") from e
+                    raise CrawlError(f"발음과 가수 영어 이름을 채우지 못했다. 나머지는 저장했으니 crawl.py roman만 다시 돌린다: {e}") from e
         elif args.dry_run:
             run_load(None, args.pages, args.dates, True)
         else:

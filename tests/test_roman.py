@@ -31,6 +31,50 @@ def test_fill_roman_adds_only_what_is_missing(conn):
     assert crawl.fill_roman(conn) == 0
 
 
+def test_fill_artist_en_copies_only_a_single_name(conn):
+    conn.execute(crawl.FOREIGN_NAME_DDL.replace("create table if not exists", "create temp table"))
+    names = {}
+    for number, artist, deleted, name in [
+        (1, "あいみょん", None, "Aimyon"), (2, "あいみょん", None, None),
+        (3, "가수A", None, "A"), (4, "가수A", None, "B"), (5, "가수A", None, ""),
+        (6, "방탄소년단", None, "BTS"), (7, "방탄소년단", None, ""),
+        (8, "あいみょん", "2026-01-01", None), (9, "모르는 가수", None, None),
+        (10, "지운 가수", "2026-01-01", "Gone"), (11, "지운 가수", None, None),
+    ]:
+        i = conn.execute("insert into song_info (song_number, song_name, artist_name, deleted_at)"
+                         " values (%s, 'x', %s, %s) returning song_info_id", (number, artist, deleted)).fetchone()[0]
+        names[i] = number
+        if name is not None:
+            conn.execute("insert into song_foreign_name (song_info_id, name_roman, artist_en) values (%s, 'r', %s)", (i, name))
+
+    assert crawl.fill_artist_en(conn) == 3
+    got = {names[i]: (roman, en) for i, roman, en in
+           conn.execute("select song_info_id, name_roman, artist_en from song_foreign_name")}
+    assert got == {1: ("r", "Aimyon"), 2: ("", "Aimyon"), 3: ("r", "A"), 4: ("r", "B"), 5: ("r", ""),
+                   6: ("r", "BTS"), 7: ("r", "BTS"), 10: ("r", "Gone"), 11: ("", "Gone")}
+    assert crawl.fill_artist_en(conn) == 0
+
+
+@pytest.mark.parametrize("mode", ["new", "chart", "roman"])
+def test_artist_names_follow_roman(monkeypatch, mode):
+    log = []
+
+    class FakeConn:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def commit(self): pass
+
+    monkeypatch.setattr(crawl, "connect", FakeConn)
+    monkeypatch.setattr(crawl, "TJ", lambda: None)
+    monkeypatch.setattr(crawl, "run_new", lambda *a: None)
+    monkeypatch.setattr(crawl, "run_chart", lambda *a: None)
+    monkeypatch.setattr(crawl, "ensure_foreign_name", lambda conn: None)
+    monkeypatch.setattr(crawl, "fill_roman", lambda conn: log.append("roman"))
+    monkeypatch.setattr(crawl, "fill_artist_en", lambda conn: log.append("artist"))
+    assert crawl.main([mode]) == 0
+    assert log == ["roman", "artist"]  # 발음은 이름 행이 있어도 채우지만 순서를 지켜 둔다
+
+
 def test_new_songs_are_committed_before_roman_fails(monkeypatch, capsys):
     log = []
 
@@ -48,6 +92,7 @@ def test_new_songs_are_committed_before_roman_fails(monkeypatch, capsys):
     monkeypatch.setattr(crawl, "run_new", lambda *a: log.append("new"))
     monkeypatch.setattr(crawl, "ensure_foreign_name", lambda conn: None)
     monkeypatch.setattr(crawl, "fill_roman", broken)
+    monkeypatch.setattr(crawl, "fill_artist_en", lambda conn: log.append("artist"))
     assert crawl.main(["new"]) == 1
     assert log == ["new", "commit", "roman"]
     # 차트를 다시 돌리면 점수가 두 번 바뀌니 무엇을 돌려야 하는지 적는다
